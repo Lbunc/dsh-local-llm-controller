@@ -6,7 +6,7 @@
 
 **A DSH plugin: start/stop a local llama.cpp server from the settings page — make your local model the DSH session model**
 
-The control card lives in Settings → Plugins → Local LLM Controller
+The control page lives in Settings → Local LLM (left nav, below Agent Presets)
 
 **English** | [简体中文](README.md)
 
@@ -24,7 +24,7 @@ The control card lives in Settings → Plugins → Local LLM Controller
 
 ## Features
 
-- **One-click local server control**: launch or stop llama-server from the Settings → Plugins card; status, error reason and recent logs show on the same card. DSH reaps plugin child processes on restart.
+- **One-click local server control**: launch or stop llama-server from the Settings → Local LLM page; status, error reason and recent logs show on the same page. DSH reaps plugin child processes on restart.
 - **Dual-slot model management**: slots A / B each bind a model folder; all GGUFs inside are auto-scanned into a pickable list. The vision projector (mmproj) is auto-detected and auto-attached in vision mode.
 - **Eight launch-parameter groups**: organized by slot × text/vision × fast/long, with freely editable rows and prefilled basics, Each row can be marked as a switch or a value.
 - **One-click session hookup**: writes the picked model into the DSH model page (see the entry table in the usage flow), ready to pick at the bottom of any session.
@@ -74,7 +74,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
    | Port | Default 55555; written into the provider baseURL by Add to model list |
    | API key | Blank = no auth (loopback only); a placeholder auth header is written either way (client protocol requirement) |
 
-   <p align="center"><img src="images/setting-plug.png" width="420" alt="Settings → Plugins (config card)"></p>
+   <p align="center"><img src="images/setting-plug.png" width="420" alt="Settings → Local LLM (control page)"></p>
 
 2. **Slots**: enter a model folder path for each of slots A / B (containing the model GGUFs; add an mmproj for vision), then click Save config.
 3. **Add to model list**: after saving, all model GGUFs in the folder become candidate bubbles (mmproj never appears — it is wired automatically in vision mode). Pick one, save, then click Add to model list. The model name is derived from the file name; rename on the Settings → Models page if needed. Entries re-sync to the active preset group on every start (switch fast/long and restart to update), with these values:
