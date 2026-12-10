@@ -84,6 +84,8 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
    | contextWindow | The slot's fast-group -c value |
    | maxTokens | One quarter of that -c value (reduced from one half in v2.1.2: an oversized reservation crushes the compaction threshold — see "Local compaction engine") |
 
+   > **Reasoning-effort mapping**: the written model entry carries four `reasoningEfforts` tiers; the default tier is `high`, which passes `xhigh` to the model. Full mapping: `off → none`, `low → low`, `medium → high`, `high → xhigh`. These values target Qwen-family chat templates (Qwen4 accepts only `xhigh/high/low/off`). Other templates may accept different values — edit the entry's actual passed value on the DSH Models page; the plugin does not overwrite manual edits there.
+
 4. **Launch parameters**: eight groups (slot × text/vision × fast/long); the group being edited is shown in the editor title. Each row is a flag/value pair with add and remove controls; basics are prefilled and recommended sets are in "Recommended launch parameters". The following are managed by the plugin — never add them manually:
 
    | Plugin-managed parameters | Applies to |
@@ -103,6 +105,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
 
 ### Notes
 
+- Startup times out after 90 s by default; set `startupTimeoutMs` in `local-llm.config.json` to change it. If the server is still writing output at the deadline, the wait is extended up to twice instead of killing it unconditionally.
 - After switching the model file in the same slot, the Provider Key changes with the file name: the old entry on the Settings → Models page is never overwritten or removed automatically. Delete it manually, then write the new one.
 - The image decoder of old llama-server builds does not support WebP. This plugin raises DSH's image-request budget to 16 MiB / 4096², so regular PNG/JPEG screenshots and large images pass through untouched; convert WebP sources to PNG/JPEG before sending.
 - The vision projector file must contain mmproj in its file name to be auto-detected.

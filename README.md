@@ -73,8 +73,11 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
    | contextWindow | 槽位快速参数组的 -c 值                                       |
    | maxTokens     | 上述 -c 值的四分之一（v2.1.2 起由二分之一下调：预留过大会压低压缩阈值，见「本地压缩引擎」） |
 
+   > **思考档位映射**：写入模型条目时会附带四档 `reasoningEfforts`，默认档为 `high`，即向模型传 `xhigh`。完整映射为 `off → none`、`low → low`、`medium → high`、`high → xhigh`。这套取值面向 Qwen 系 chat 模板（Qwen4 只认 `xhigh/high/low/off`）；其他模型模板可接受的值可能不同，可在 设置 → 模型 页直接修改该模型条目的实际传入值，插件不会覆盖模型页的手工修改。
+
 ### 注意事项
 
+- 启动超时默认 90 秒，可在 `local-llm.config.json` 用 `startupTimeoutMs` 调整；超时后若服务端仍在持续输出，会最多自动延长两次，不会无条件杀进程。
 - 同一槽位更换模型文件后，Provider Key 随文件名变化：设置 → 模型 页的旧条目不会被自动覆写或删除，需手动删除后重新写入。
 - 旧版 llama-server 的图片解码器不支持 WebP。本插件已将 DSH 的图片请求预算提升至 16 MiB / 4096²，常规 PNG/JPEG 截图与大图可原样直达；WebP 源文件请先转换为 PNG/JPEG 再发送。
 - 视觉投影器文件须在文件名中包含 mmproj 方可被自动识别，默认卸载到GPU，需要卸载到CPU添加 -mmdev none 。

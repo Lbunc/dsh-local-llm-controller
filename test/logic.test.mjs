@@ -1,16 +1,34 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import {
   PRESET_GROUPS,
   isSwitchFlag,
   buildPresetArgv,
   deriveModelNames,
+  modelShardInfo,
+  isSelectableModelFile,
   defaultPresetArgs,
   normalizeArgRow,
   normalizePresets,
   argValue,
   maxTokensFor,
+  normalizeLogging,
+  mergeConfig,
+  extractUsage,
+  detectPurpose,
+  SplitLog,
+  stripAnsi,
+  formatRunId,
+  cleanupOldRuns,
+  cleanupOldSnapshots,
+  humanRequestLine,
+  requestStatus,
+  buildReportHtml,
 } from '../lib/index.js'
+import LocalLlmService from '../lib/index.js'
 import { marginTokens, resolveSpec, summaryCallBudget } from '../lib/compaction-math.js'
 import { selectCompactableRange } from '../lib/compaction.js'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
@@ -347,4 +365,513 @@ test('selectCompactableRange: 单条真实消息的区间仍合法（守卫不�
   const session = fakeSession([systemEv(10), userEv(1000), userEv(1000)])
   const range = selectCompactableRange(session, priced([0, 1, 2], [10, 1000, 1000]), 1000)
   assert.deepEqual(range, { start: 1, end: 1 })
+})
+
+// ---------------------------------------------------------------------------
+// Observability helpers (server log + request telemetry)
+// ---------------------------------------------------------------------------
+
+test('normalizeLogging: 默认写到 <DSH_HOME>/logs/local-llm，带体量上限', () => {
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = path.join(os.tmpdir(), 'dsh-logging-default-home')
+  try {
+    const l = normalizeLogging({}, '')
+    assert.equal(l.dir, path.join(process.env.DSH_HOME, 'logs', 'local-llm'))
+    assert.equal(l.enabled, true)
+    assert.equal(l.serverLog, true)
+    assert.equal(l.serverLogMaxBytes, 64 * 1024 * 1024)
+    assert.equal(l.serverLogKeep, 5)
+    assert.equal(l.requestLog, true)
+    assert.equal(l.requestLogMaxBytes, 32 * 1024 * 1024)
+    assert.equal(l.partMaxBytes, 128 * 1024 * 1024)
+    assert.equal(l.snapshotKeepDays, 30)
+    assert.equal(l.timeoutMs, 300000)
+    assert.equal(l.proxy, true)
+    assert.equal(l.proxyPort, 0)
+    assert.equal(l.verbose, true)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+  }
+})
+
+test('normalizeLogging: 文件层覆盖 + 相对路径按 DSH_HOME 解析', () => {
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = path.join(os.tmpdir(), 'dsh-logging-override-home')
+  try {
+    const l = normalizeLogging({ dir: 'logs/custom', serverLog: false, proxy: false, proxyPort: 70001, serverLogMaxBytes: 10, partMaxBytes: 10 }, '/models')
+    assert.equal(l.dir, path.join(process.env.DSH_HOME, 'logs', 'custom'))
+    assert.equal(l.serverLog, false)
+    assert.equal(l.proxy, false)
+    assert.equal(l.proxyPort, 0) // 越界端口回落 0
+    assert.equal(l.serverLogMaxBytes, 1024 * 1024) // 小于 1MiB 会被抬到下限
+    assert.equal(l.partMaxBytes, 1024 * 1024)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+  }
+})
+
+test('extractUsage: 优先 usage，只有 timings 时用 prompt_n+cache_n', () => {
+  const a = extractUsage({
+    usage: { prompt_tokens: 151559, completion_tokens: 9395, prompt_tokens_details: { cached_tokens: 145795 } },
+    timings: { prompt_n: 5764, cache_n: 145795, predicted_n: 9395, prompt_ms: 12000, predicted_ms: 232000 },
+  })
+  assert.equal(a.promptTokens, 151559)
+  assert.equal(a.cachedTokens, 145795)
+  assert.equal(a.completionTokens, 9395)
+  assert.equal(a.serverPromptMs, 12000)
+  assert.equal(a.serverDecodeMs, 232000)
+
+  const b = extractUsage({ timings: { prompt_n: 140450, cache_n: 0, predicted_n: 25390, prompt_ms: 293000, predicted_ms: 627000 } })
+  assert.equal(b.promptTokens, 140450)
+  assert.equal(b.cachedTokens, 0)
+  assert.equal(b.completionTokens, 25390)
+  assert.equal(b.totalTokens, 165840)
+
+  const c = extractUsage({ timings: {
+    prompt_n: 394, cache_n: 179892, predicted_n: 22401,
+    prompt_ms: 1094.44, prompt_per_second: 359.9,
+    predicted_ms: 545400, predicted_per_second: 41.07,
+    draft_n: 18800, draft_n_accepted: 13001,
+  } })
+  assert.equal(c.promptN, 394)
+  assert.equal(c.cacheN, 179892)
+  assert.equal(c.promptTps, 359.9)
+  assert.equal(c.decodeTps, 41.07)
+  assert.equal(c.draftN, 18800)
+  assert.equal(c.draftAccepted, 13001)
+
+  assert.equal(extractUsage({ choices: [] }), null)
+})
+
+test('detectPurpose: 摘要指令正文命中 compaction，其余 normal', () => {
+  assert.equal(detectPurpose('You are now acting as a compaction engine for this AI coding assistant. Condense...'), 'compaction')
+  assert.equal(detectPurpose('read this file and fix the bug'), 'normal')
+  assert.equal(detectPurpose(Buffer.from('compaction engine for this AI coding assistant')), 'compaction')
+})
+
+test('stripAnsi: 去掉 llama.cpp 的终端颜色', () => {
+  assert.equal(stripAnsi('\u001b[32mok\u001b[0m'), 'ok')
+})
+
+test('SplitLog: 超过 128MiB 切成 .part2/.part3，不删除分片', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-log-'))
+  try {
+    const log = new SplitLog(dir, 'requests-20261211-153012.jsonl', 1024 * 1024)
+    for (let i = 0; i < 3000; i += 1) log.write('x'.repeat(1000) + '\n')
+    log.close()
+    const files = fs.readdirSync(dir).sort()
+    assert.ok(files.includes('requests-20261211-153012.jsonl'))
+    assert.ok(files.some((f) => f.endsWith('.part2')))
+    assert.ok(files.every((f) => !/\.part1$/.test(f)))
+    for (const f of files) assert.ok(fs.statSync(path.join(dir, f)).size <= 1024 * 1024)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('SplitLog: 每行加控制器时间戳，且不跨分片截断行', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-stamp-'))
+  try {
+    const log = new SplitLog(dir, 'llama-server-x.log', 1024 * 1024, { prefixTimestamp: true })
+    log.write('hello\nworld\n')
+    log.close()
+    const text = fs.readFileSync(path.join(dir, 'llama-server-x.log'), 'utf8')
+    assert.match(text, /^\[\d{4}-\d{2}-\d{2}T[^\]]+\] hello\n\[\d{4}-\d{2}-\d{2}T[^\]]+\] world\n$/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('run 文件命名与保留：只留当前与上一次启动，两个产物成对删除', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-run-cleanup-'))
+  try {
+    for (const id of ['20261210-100000', '20261211-100000', '20261211-110000']) {
+      fs.writeFileSync(path.join(dir, 'llama-server-' + id + '.log'), 's')
+      fs.writeFileSync(path.join(dir, 'requests-' + id + '.jsonl'), 'j')
+      fs.writeFileSync(path.join(dir, 'requests-' + id + '.txt'), 't')
+      fs.writeFileSync(path.join(dir, 'snapshot-' + id + '.json'), '{}')
+    }
+    fs.writeFileSync(path.join(dir, 'requests-20261211-110000.jsonl.part2'), 'p2')
+    const res = cleanupOldRuns(dir, '20261211-120000', 2)
+    const left = fs.readdirSync(dir).sort()
+    assert.deepEqual(left.filter((f) => f.includes('20261210-100000') && !f.startsWith('snapshot-')), [])
+    assert.ok(left.includes('snapshot-20261210-100000.json'), '快照由 30 天策略管理，不参与两次启动轮转')
+    assert.ok(res.removed.some((f) => f.includes('20261210-100000') && !f.startsWith('snapshot-')))
+    assert.ok(left.includes('requests-20261211-110000.jsonl.part2'))
+    assert.ok(left.includes('requests-20261211-110000.txt'))
+    assert.ok(left.filter((f) => f.includes('20261211-120000')).length === 0, '当前 run 尚未创建')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('snapshot 30 天清理：旧文件删除，新文件保留', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-snap-cleanup-'))
+  try {
+    const old = path.join(dir, 'snapshot-20261101-100000.json')
+    const fresh = path.join(dir, 'snapshot-20261211-100000.json')
+    fs.writeFileSync(old, '{}')
+    fs.writeFileSync(fresh, '{}')
+    const past = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000)
+    fs.utimesSync(old, past, past)
+    const removed = cleanupOldSnapshots(dir, 30)
+    assert.deepEqual(removed, ['snapshot-20261101-100000.json'])
+    assert.ok(fs.existsSync(fresh))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('formatRunId: 本地时间 YYYYMMDD-HHmmss', () => {
+  assert.match(formatRunId(new Date(2026, 11, 11, 15, 30, 12)), /^20261211-153012$/)
+})
+
+test('requestStatus: 正常/超时/取消/错误', () => {
+  assert.equal(requestStatus({}), 'normal')
+  assert.equal(requestStatus({ aborted: true, timedOut: true }), 'timeout')
+  assert.equal(requestStatus({ aborted: true, timedOut: false }), 'cancel')
+  assert.equal(requestStatus({ error: 'boom' }), 'error')
+  assert.equal(requestStatus({ httpStatus: 500 }), 'error')
+})
+
+test('humanRequestLine: 一行含用途、缓存/新算、tps、draft、TTFB、排队、状态', () => {
+  const line = humanRequestLine({
+    ts: '2026-12-11T07:30:12.000Z', purpose: 'compaction', session: 's1',
+    promptTokens: 180286, cachedTokens: 179892, newPromptTokens: 394,
+    promptN: 394, prefillMs: 1094, prefillTps: 359.9,
+    decodeMs: 545400, decodeTps: 41.07, completionTokens: 22401,
+    draftN: 18800, draftAccepted: 13001, draftAcceptRate: 13001 / 18800,
+    ttfbMs: 1094, queueMs: 0, status: 'normal',
+  })
+  assert.ok(line.includes('用途=compaction'))
+  assert.ok(line.includes('缓存=179,892'))
+  assert.ok(line.includes('新算=394'))
+  assert.ok(line.includes('prefill=1.09s (359.9 t/s)'))
+  assert.ok(line.includes('decode=545.40s (41.1 t/s)'))
+  assert.ok(line.includes('draft=18,800/13,001 (69.2%)'))
+  assert.ok(line.includes('状态=正常'))
+  assert.ok(!line.includes('\n'))
+})
+
+test('buildReportHtml: 自包含、四块图表、不含 prompt 原文', () => {
+  const html = buildReportHtml([
+    {
+      kind: 'request', startedAt: '2026-12-11T07:30:00.000Z', purpose: 'compaction',
+      promptTokens: 180286, cachedTokens: 179892, prefillTps: 359.9, decodeTps: 41.07,
+      totalMs: 546700, status: 'normal', body: 'PROMPT-TEXT-MUST-NOT-APPEAR',
+    },
+  ], { generatedAt: '2026-12-11T08:00:00.000Z', runs: 1 })
+  assert.ok(html.startsWith('<!doctype html>'))
+  assert.ok(html.includes('prefill / decode 吞吐时序'))
+  assert.ok(html.includes('缓存命中率'))
+  assert.ok(html.includes('prompt 规模分布'))
+  assert.ok(html.includes('按用途分组的耗时占比'))
+  assert.ok(html.includes('<svg'))
+  assert.ok(!html.includes('PROMPT-TEXT-MUST-NOT-APPEAR'))
+  assert.ok(!/<script[^>]+src=/.test(html))
+})
+
+test('run 日志：按启动命名、jsonl 与人读版成对、快照与报告可生成', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-run-logs-'))
+  try {
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.CFG = { logging: normalizeLogging({ dir }, ''), port: 55555, llamaDir: '', serverExe: 'llama-server.exe' }
+    svc.status = 'stopped'
+    svc.slot = 'a'
+    svc.mode = 'text'
+    svc.preset = 'long'
+    svc.run = null
+    svc.requestSeq = 0
+    svc._openLogs()
+    svc._onServerChunk(Buffer.from('llama-server ready\n'), 'stdout')
+    svc._writeRequest({
+      ts: new Date().toISOString(), kind: 'request', source: 'proxy', requestId: 'r1',
+      purpose: 'compaction', session: 's1', status: 'normal', promptTokens: 180286,
+      cachedTokens: 179892, newPromptTokens: 394, prefillMs: 1094, prefillTps: 359.9,
+      decodeMs: 545400, decodeTps: 41.07, completionTokens: 22401, totalMs: 546700,
+      draftN: 18800, draftAccepted: 13001, draftAcceptRate: 13001 / 18800, ttfbMs: 1094, queueMs: 0,
+    })
+    svc._writeServerPerf('r1', {
+      serverPromptMs: 1094, promptTps: 359.9, promptN: 394, cacheN: 179892,
+      serverDecodeMs: 545400, decodeTps: 41.07, predictedN: 22401, draftN: 18800, draftAccepted: 13001,
+    })
+    const runId = svc.run.runId
+    svc._closeLogs()
+    const names = fs.readdirSync(dir).sort()
+    assert.ok(names.includes('llama-server-' + runId + '.log'))
+    assert.ok(names.includes('requests-' + runId + '.jsonl'))
+    assert.ok(names.includes('requests-' + runId + '.txt'))
+    assert.ok(names.includes('snapshot-' + runId + '.json'))
+    const human = fs.readFileSync(path.join(dir, 'requests-' + runId + '.txt'), 'utf8').trim()
+    assert.ok(human.includes('用途=compaction'))
+    assert.ok(human.includes('状态=正常'))
+    const jsonl = fs.readFileSync(path.join(dir, 'requests-' + runId + '.jsonl'), 'utf8').trim().split('\n')
+    assert.equal(jsonl.length, 2)
+    assert.equal(JSON.parse(jsonl[1]).requestId, 'r1')
+    const report = svc.generateReport()
+    assert.ok(fs.existsSync(report.path))
+    assert.ok(report.path.includes(path.join('logs', 'local-llm', 'reports')) || report.path.includes('reports'))
+    const html = fs.readFileSync(report.path, 'utf8')
+    assert.ok(html.includes('缓存命中率'))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('mergeConfig: 载荷只覆盖提供的字段，未知顶层键与对象子字段保留', () => {
+  const merged = mergeConfig(
+    { a: 1, nested: { x: 1, y: 2 }, arr: [1, 2], unknown: { keep: true } },
+    { nested: { y: 9, z: 3 }, arr: [3] },
+  )
+  assert.deepEqual(merged, {
+    a: 1,
+    nested: { x: 1, y: 9, z: 3 },
+    arr: [3],
+    unknown: { keep: true },
+  })
+})
+
+test('saveConfig: 通用合并保留 alias/serverExe/settingsNs/curlPath/未知键/logging/port', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-save-merge-'))
+  const slotDir = path.join(home, 'models')
+  fs.mkdirSync(slotDir)
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const existing = {
+      llamaDir: slotDir,
+      serverExe: 'custom-server.exe',
+      settingsNs: 'custom-ns',
+      curlPath: 'C:/tools/curl.exe',
+      port: 54321,
+      apiKey: 'old-key',
+      futureTop: { keep: true },
+      logging: { enabled: true, dir: '{DSH_HOME}/logs/custom', timeoutMs: 600000 },
+      slots: {
+        a: {
+          dir: slotDir, file: 'a.gguf', alias: 'KEEP-A', futureSlot: 'x',
+          presets: { 'text:fast': [{ flag: '-c', value: '32768', switch: false }] },
+        },
+        b: {
+          dir: slotDir, file: 'b.gguf', alias: 'KEEP-B',
+          presets: { 'text:fast': [{ flag: '-c', value: '16384', switch: false }] },
+        },
+      },
+    }
+    const cfgPath = path.join(home, 'local-llm.config.json')
+    fs.writeFileSync(cfgPath, JSON.stringify(existing, null, 2), 'utf8')
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.config = {}
+    svc.saveConfig({
+      llamaDir: slotDir,
+      apiKey: '',
+      // port omitted on purpose: the card omits a blank port
+      slots: {
+        a: {
+          dir: slotDir, file: 'a2.gguf',
+          presets: { 'text:fast': [{ flag: '-c', value: '65536', switch: false }] },
+        },
+      },
+    })
+    let saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    assert.equal(saved.serverExe, 'custom-server.exe')
+    assert.equal(saved.settingsNs, 'custom-ns')
+    assert.equal(saved.curlPath, 'C:/tools/curl.exe')
+    assert.equal(saved.port, 54321)
+    assert.equal(saved.apiKey, '')
+    assert.deepEqual(saved.futureTop, { keep: true })
+    assert.deepEqual(saved.logging, existing.logging)
+    assert.equal(saved.slots.a.alias, 'KEEP-A')
+    assert.equal(saved.slots.a.futureSlot, 'x')
+    assert.equal(saved.slots.a.file, 'a2.gguf')
+    assert.equal(argValue(saved.slots.a.presets['text:fast'], '-c'), '65536')
+    assert.equal(saved.slots.b.alias, 'KEEP-B')
+    assert.equal(argValue(saved.slots.b.presets['text:fast'], '-c'), '16384')
+
+    // A partial logging patch keeps the rest of the block (single merge path).
+    svc.saveConfig({ slots: {}, logging: { timeoutMs: 900000 } })
+    saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    assert.equal(saved.logging.timeoutMs, 900000)
+    assert.equal(saved.logging.enabled, true)
+    assert.equal(saved.logging.dir, '{DSH_HOME}/logs/custom')
+
+    // Empty/non-integer port must not overwrite the file's value.
+    svc.saveConfig({ port: '', slots: {} })
+    svc.saveConfig({ port: 0, slots: {} })
+    saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    assert.equal(saved.port, 54321)
+
+    // A valid port is written through.
+    svc.saveConfig({ port: 23456, slots: {} })
+    saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+    assert.equal(saved.port, 23456)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('addProviders: 每次调用重新 resolveConfig，手工改文件后立即生效', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-add-providers-'))
+  const slotDir = path.join(home, 'models')
+  fs.mkdirSync(slotDir)
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const cfgPath = path.join(home, 'local-llm.config.json')
+  try {
+    const cfg = {
+      llamaDir: slotDir,
+      settingsNs: 'llm-pi-ai',
+      slots: {
+        a: {
+          dir: slotDir, file: 'model.gguf', alias: 'alpha',
+          presets: { 'text:fast': [{ flag: '-c', value: '32768', switch: false }] },
+        },
+        b: { dir: slotDir, file: '', alias: '', presets: {} },
+      },
+    }
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8')
+    const calls = []
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.config = {}
+    svc.status = 'stopped'
+    svc.ctx = {
+      settings: {
+        describe: () => [{ ns: 'llm-pi-ai', revision: 1, value: { providers: {} } }],
+        mutate: async (ns, ops, revision) => { calls.push({ ns, ops, revision }) },
+      },
+    }
+    await svc.addProviders()
+    assert.equal(calls[0].ops[0].value['dsh-local'].models[0].id, 'alpha')
+    cfg.slots.a.alias = 'beta'
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8')
+    await svc.addProviders()
+    assert.equal(calls[1].ops[0].value['dsh-local'].models[0].id, 'beta')
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('D2: 多分片只有首片可选，显示名不带分片后缀', () => {
+  assert.deepEqual(modelShardInfo('m-00001-of-00002.gguf'), { part: 1, total: 2 })
+  assert.equal(isSelectableModelFile('m-00001-of-00002.gguf'), true)
+  assert.equal(isSelectableModelFile('m-00002-of-00002.gguf'), false)
+  assert.equal(isSelectableModelFile('single.gguf'), true)
+  assert.equal(isSelectableModelFile('mmproj-single.gguf'), false)
+  assert.equal(deriveModelNames('Qwen4-35B-00001-of-00002.gguf').alias, 'Qwen4-35B')
+  assert.equal(deriveModelNames('Qwen4-35B-00002-of-00002.gguf').alias, 'Qwen4-35B')
+})
+
+test('D2: resolveModelFiles 缺文件/选错分片时明确报错，不静默回退', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-shards-'))
+  try {
+    for (const n of ['m-00001-of-00002.gguf', 'm-00002-of-00002.gguf', 'other.gguf', 'mmproj-x.gguf']) {
+      fs.writeFileSync(path.join(dir, n), '')
+    }
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.CFG = { slots: { a: { dir, file: 'm-00001-of-00002.gguf' } } }
+    assert.equal(svc.resolveModelFiles('a').file, dir + '/m-00001-of-00002.gguf')
+    svc.CFG.slots.a.file = 'm-00002-of-00002.gguf'
+    assert.throws(() => svc.resolveModelFiles('a'), /part-2/)
+    svc.CFG.slots.a.file = 'missing.gguf'
+    assert.throws(() => svc.resolveModelFiles('a'), /不存在/)
+    svc.CFG.slots.a.file = ''
+    assert.throws(() => svc.resolveModelFiles('a'), /未选择/)
+    svc.CFG.slots.a.file = 'mmproj-x.gguf'
+    assert.throws(() => svc.resolveModelFiles('a'), /视觉投影/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('D4: argValue 识别 -c/--ctx-size 与 -n/--predict 别名', () => {
+  assert.equal(argValue([{ flag: '--ctx-size', value: '131072' }], '-c'), '131072')
+  assert.equal(argValue([{ flag: '-c', value: '32768' }], '--ctx-size'), '32768')
+  assert.equal(argValue([{ flag: '--predict', value: '4096' }], '-n'), '4096')
+  assert.equal(argValue([{ flag: '-n', value: '2048' }], '--predict'), '2048')
+  assert.equal(maxTokensFor([{ flag: '--ctx-size', value: '131072' }]), 32768)
+})
+
+test('A4: fail 清空 proc/proxy/run，允许再次启动', () => {
+  const svc = Object.create(LocalLlmService.prototype)
+  let terminated = 0, proxyStopped = 0, logsClosed = 0, pollingStopped = 0
+  svc.proc = { terminate() { terminated += 1 } }
+  svc.status = 'starting'
+  svc.starting = true
+  svc.readLogTail = () => 'tail'
+  svc.stopPolling = () => { pollingStopped += 1 }
+  svc._stopProxy = () => { proxyStopped += 1 }
+  svc._closeLogs = () => { logsClosed += 1 }
+  svc.fail('boom')
+  assert.equal(svc.status, 'error')
+  assert.equal(svc.lastError, 'boom')
+  assert.equal(svc.logTail, 'tail')
+  assert.equal(svc.proc, null)
+  assert.equal(svc.starting, false)
+  assert.equal(terminated, 1)
+  assert.equal(proxyStopped, 1)
+  assert.equal(logsClosed, 1)
+  assert.equal(pollingStopped, 1)
+})
+
+test('A3: startupTimeoutMs 从配置读取并夹到 10s 下限', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-start-timeout-'))
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const cfgPath = path.join(home, 'local-llm.config.json')
+  try {
+    fs.writeFileSync(cfgPath, JSON.stringify({ llamaDir: home, startupTimeoutMs: 180000, slots: {} }), 'utf8')
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.config = {}
+    assert.equal(svc.resolveConfig().startupTimeoutMs, 180000)
+    fs.writeFileSync(cfgPath, JSON.stringify({ llamaDir: home, startupTimeoutMs: 5000, slots: {} }), 'utf8')
+    assert.equal(svc.resolveConfig().startupTimeoutMs, 10000)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('A6: startSlot 在入口即把状态置为 starting', () => {
+  const svc = Object.create(LocalLlmService.prototype)
+  svc.status = 'stopped'
+  svc.starting = false
+  let observed = null
+  svc.resolveConfig = () => {
+    observed = svc.status
+    throw new Error('stop after observation')
+  }
+  assert.throws(() => svc.startSlot('a', 'text', 'long'))
+  assert.equal(observed, 'starting')
+})
+
+test('D1: 人读行标记模型挂名不符', () => {
+  const line = humanRequestLine({
+    ts: '2026-12-11T00:00:00Z', purpose: 'normal', status: 'normal',
+    modelMismatch: true, expectedModel: 'alpha',
+  })
+  assert.ok(line.includes('模型不符(期望=alpha)'))
+})
+
+test('SplitLog: 单次超大写入也会切到 part2/part3', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-split-big-'))
+  try {
+    const log = new SplitLog(dir, 'big.log', 1024 * 1024)
+    log.write('x'.repeat(2_500_000) + '\n')
+    log.close()
+    const files = fs.readdirSync(dir).sort()
+    assert.ok(files.includes('big.log'))
+    assert.ok(files.includes('big.log.part2'))
+    assert.ok(files.includes('big.log.part3'))
+    assert.ok(fs.statSync(path.join(dir, 'big.log')).size <= 1024 * 1024)
+    assert.ok(fs.statSync(path.join(dir, 'big.log.part2')).size <= 1024 * 1024)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
