@@ -57,7 +57,7 @@ Common commands:
 
 ```text
 dsh plugin --profile web outdated                                       # check updates; no output = up to date
-dsh plugin --profile web add dsh-local-llm-controller@2.1.3             # install a pinned version
+dsh plugin --profile web add dsh-local-llm-controller@2.1.4             # install a pinned version
 npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equivalent when the dsh CLI is not installed globally
 ```
 
@@ -171,6 +171,25 @@ The command automatically cleans the profile's bundle registration and dependenc
 
 Full measurements, model-selection conclusions, and the experiment methodology are in "Further reading".
 
+### Context-reuse parameters (--ctx-checkpoints / --cache-ram)
+
+`--ctx-checkpoints` decides how much a request that rewrites the prefix can still reuse; `--cache-ram` decides whether a previous prompt state survives a task switch. Neither affects plain append-only requests.
+
+| Parameter | Measured facts | Recommendation |
+| :- | :- | :- |
+| `--ctx-checkpoints N` | Checkpoints are created only at user-message starts or near the prompt end (minimum spacing 8192). Each one is a **fixed** ~71.5 MiB, stored in **host RAM, not VRAM** (charged against the same `--cache-ram` budget as the prompt state). | **8**. N=4 covers only the last 17.6K tokens of a 214K prompt, so a tail rewrite hits 0; N=8 covers ~74K. |
+| `--cache-ram N` | A full 214K-prompt state measured ~3,149 MiB (including a 288 MiB speculative draft); that entry plus 4 checkpoints is 3,435 MiB. If it does not fit, the state is simply **not saved** (no truncation, no degradation). | ≥ **3584** at 170K; **4096** at 215K. |
+
+> When VRAM is tight, cut `-c` (a 256K q8_0 KV cache is ~3.4 GiB), not the checkpoint count.
+
+## Logs and report
+
+- **Location**: `~/.dsh/logs/local-llm/`, named per run as `llama-server-<runId>.log` / `requests-<runId>.jsonl`; a single file is split into `.part2`, `.part3`, … at **128 MiB**.
+- **Retention**: startup cleanup keeps a per-family run count — `serverLogKeep` defaults to **5**, `requestLogKeep` to **10**; non-integers, 0 and negative values fall back to the default. `serverLogMaxBytes` / `requestLogMaxBytes` are deprecated and no longer drive rotation (splitting is fixed at 128 MiB).
+- **Log level**: the plugin injects no verbose flag. `-v` is a **bare switch** (it takes no value); to pick a level use `-lv N` (`-lv 4` already shows checkpoint lines; DEBUG lines such as `do_checkpoint` need `-lv 5`).
+- **Report**: `npm run report -- --requests <requests-*.jsonl> [--session <session.v4.jsonl.zstd>] [--server-log <llama-server-*.log>] [--out <report.html>]`. `--server-log` automatically concatenates `.part2/.part3` shards of the same run, and `n_ctx_slot` comes from its **first** occurrence so verbose repeats cannot overwrite it.
+- **Cache verification script**: `scripts/verify-cache-reuse.ps1` (PowerShell 5.1+), parameters `-BaseUrl`, `-ApiKey`, `-LogPath`, `-PromptTokens` (default 30000), `-Messages` (default 0 = one large message; `-Messages 20` exercises checkpoint hits across many message boundaries, an even count is bumped to the next odd one so the last message stays `user`).
+
 ## Further reading
 
 - [Tuning report archive (per-model reports)](docs/measurements/README.md): a cross-model lessons digest plus one report per model — 35B / 9B / 27B / Occamy (numbered 00-08) — with a conclusions digest, cross-model capability comparison, and raw-log locations.
@@ -199,7 +218,7 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 | Small-window behavior | Formula goes negative at 32768 (auto-compaction silently disabled); at 131072 the threshold drops to 37.5%, firing far too early | Threshold 22937 at 32768 and 91750 at 131072 — both about 70% |
 | Re-triggering | Summary plus retained tail can exceed the threshold again next turn | The capped-tail construction keeps the post-compaction usage well below the threshold, eliminating the feedback loop |
 | Summarization call | Fixed 65,536-token budget | Three-tier fallback (below), output budget derived from remaining space |
-| Tool-result pruning | Optional | Enforced before compaction; if the usage drops below the threshold, LLM summarization is skipped entirely |
+| Tool-result pruning | Optional | Decided by `compactionMode`: `legacy` prunes before compaction, `merge` prunes after the summary is committed, `no-prune` never prunes |
 | Intended window | Million-token cloud models | 32k~256k local windows |
 
 ### Core mechanisms
@@ -209,7 +228,7 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 | Proportional threshold | threshold = min(0.7W, W − reserved − margin), margin = clamp(0.05W, 1024, 8192) |
 | Capped tail | tail ≤ min(0.16 × (W − reserved), threshold − summaryUpper − margin) |
 | Summary fallback | Local summarization on the routed model (reuses the KV prefix cache, auto-retry — 2 attempts total by default) → configured cloud summarization target (optional) → truncation-style checkpoint fallback (deterministic, model-free, the session never stalls) |
-| Pre-pruning | Old tool results are pruned before compaction; if the usage drops below the threshold, LLM summarization is skipped entirely |
+| Pre-pruning | `legacy` prunes old tool results before compaction (skipping LLM summarization when that alone drops usage below the threshold); `merge` prunes the retained tail after the summary is committed; `no-prune` never prunes |
 | Overflow recovery | Automatic recovery on request-window overflow; the manual compaction path stays compatible |
 | Runtime logs | All lines carry the [local-compaction] prefix, covering pressure checks, compaction commits, summary fallback, and overflow recovery |
 
@@ -241,11 +260,21 @@ The engine cannot automatically replace the compaction group built into the ship
 
 Presets can be declared in a user-level patch file (registered into the profile as a link dependency and listed under dsh.profile.bundles) or created with the web settings editor. Fallback and disable: point the compaction child row's name back to @deepseek-ai/dsh-compaction-basic to restore the official engine; restart DSH to take effect (bundle patch files do not hot-reload).
 
+> **Where the config goes**: keys such as `compactionMode` belong in the preset **plugin item's `config`** (the `local-compaction` object in the preset's `index.js`), not on a `cordis.patch.yml` plugin row — the patch mechanism only loads bundles and cannot address a plugin list inside a preset:
+
+```js
+{ "id": "local-compaction", "name": "dsh-local-llm-controller/compaction",
+  "config": { "compactionMode": "merge" } }
+```
+
+> Restart DSH after switching modes. Verify by triggering an automatic compaction: the log shows `模式=merge，不裁剪` (`legacy` prints `先修剪工具结果` instead), and `merge` additionally logs `merge: 摘要已提交，随后裁剪保留尾部`.
+
 Optional engine-row configuration:
 
 | Key | Notes |
 | :- | :- |
-| thresholdRatio / retainRatio / summaryReserveTokens | Threshold and reservation parameters |
+| compactionMode | Compaction/pruning ordering: `legacy` (default, prune then compact) / `no-prune` (compact without pruning) / `merge` (summary built from the pre-prune surface, retained tail pruned after the commit) |
+| thresholdRatio / retainRatio / summaryReserveTokens | Threshold and reservation parameters. `retainRatio` defaults to 0.16 in all modes and must stay below thresholdRatio; **smaller is faster but drops more detail** — 0.10~0.16 recommended |
 | summarizationProvider / summarizationModel | Cloud summarization target, configured as a pair |
 | compactionRetries / maxOverflowRetries | Retry counts for compaction and overflow recovery |
 | auto | Auto-compaction switch |

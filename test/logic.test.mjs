@@ -34,7 +34,13 @@ import {
 import LocalLlmService from '../lib/index.js'
 import { serverEvents, serverLogParts } from '../lib/report-cli.mjs'
 import { marginTokens, resolveSpec, summaryCallBudget } from '../lib/compaction-math.js'
-import { selectCompactableRange } from '../lib/compaction.js'
+import {
+  selectCompactableRange,
+  resolveCompactionPlan,
+  pruneBeforeCompaction,
+  nextCooldownState,
+  buildSummarizationInput,
+} from '../lib/compaction.js'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 
 test('deriveModelNames: slugifies a GGUF filename into alias + provider key', () => {
@@ -397,6 +403,103 @@ test('selectCompactableRange: 单条真实消息的区间仍合法（守卫不�
   const session = fakeSession([systemEv(10), userEv(1000), userEv(1000)])
   const range = selectCompactableRange(session, priced([0, 1, 2], [10, 1000, 1000]), 1000)
   assert.deepEqual(range, { start: 1, end: 1 })
+})
+
+// --- 压缩模式选择器：legacy / no-prune / merge ---
+
+/** 带 requestHeader 的会话桩：够 buildSummarizationInput 与裁剪器改写用。 */
+function summarySession(events, nodes) {
+  const seqs = nodes ?? events.map((_, seq) => seq)
+  return {
+    surface: { nodes: seqs, replaceGeneration: 0 },
+    eventAt: (seq) => events[seq],
+    deriveEventMessage: (event) => (event === undefined || event.type !== 'user/message' ? null : event.data),
+    requestHeader: () => ({}),
+  }
+}
+
+/** 伪裁剪器：把大工具结果改写成标记，并从表面删掉一条尾部消息（模拟"变少"）。 */
+function fakePruner(marker) {
+  return {
+    calls: 0,
+    pruneSession(session) {
+      this.calls += 1
+      session.eventAt(1).data.content[0].text = marker
+      if (session.surface.nodes.length > 2) session.surface.nodes.splice(2, 1)
+    },
+  }
+}
+
+const toolSessionEvents = () => [
+  { type: 'system/message', data: {} },
+  { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'RAW_TOOL_OUTPUT '.repeat(80) }] } },
+  { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'tail detail' }] } },
+]
+
+test('compactionMode: 三档的裁剪时机与默认 retainRatio', () => {
+  assert.deepEqual(resolveCompactionPlan('legacy'), { mode: 'legacy', pruneBefore: true, pruneAfter: false, retainRatio: 0.16 })
+  assert.deepEqual(resolveCompactionPlan('no-prune'), { mode: 'no-prune', pruneBefore: false, pruneAfter: false, retainRatio: 0.16 })
+  assert.deepEqual(resolveCompactionPlan('merge'), { mode: 'merge', pruneBefore: false, pruneAfter: true, retainRatio: 0.16 }, 'merge 的 retain 不放大（越大释放越少、首次全量越贵）')
+  assert.equal(resolveCompactionPlan().mode, 'legacy', '缺省必须保持 legacy，升级后行为不变')
+  assert.throws(() => resolveCompactionPlan('bogus'), /未知 compactionMode/)
+})
+
+test('merge: 摘要输入取自裁剪前的 surface（裁剪只在摘要提交后发生）', () => {
+  const session = summarySession(toolSessionEvents())
+  const pruner = fakePruner('PRUNED_MARKER')
+
+  // 1) 压缩前不裁剪
+  assert.equal(pruneBeforeCompaction('merge', pruner, session), false)
+  assert.equal(pruner.calls, 0)
+
+  // 2) 摘要请求构造输入时，被裁内容仍是原文
+  const input = buildSummarizationInput(session, [1, 2])
+  const sentText = JSON.stringify(input)
+  assert.ok(sentText.includes('RAW_TOOL_OUTPUT'), '摘要输入必须含裁剪前的原始工具结果')
+  assert.ok(!sentText.includes('PRUNED_MARKER'), '摘要输入不得含裁剪标记')
+
+  // 3) 摘要提交后（引擎 afterCompaction）才裁剪：表面变小，但已发出的输入不变
+  pruner.pruneSession(session)
+  assert.equal(pruner.calls, 1)
+  assert.equal(session.surface.nodes.length, 2, '裁剪后表面节点数应变少')
+  assert.ok(JSON.stringify(buildSummarizationInput(session, [1])).includes('PRUNED_MARKER'))
+  // 发送时的序列化快照（sentText）不受后续裁剪影响
+  assert.ok(sentText.includes('RAW_TOOL_OUTPUT'), '摘要请求载荷快照不受后续裁剪影响')
+})
+
+test('legacy / no-prune: 裁剪时机不同，且 legacy 行为保持不变', () => {
+  const legacySession = summarySession(toolSessionEvents())
+  const legacyPruner = fakePruner('PRUNED_MARKER')
+  assert.equal(pruneBeforeCompaction('legacy', legacyPruner, legacySession), true)
+  assert.equal(legacyPruner.calls, 1)
+  // legacy 的摘要输入是裁剪后的内容（历史行为）
+  assert.ok(JSON.stringify(buildSummarizationInput(legacySession, [1, 2])).includes('PRUNED_MARKER'))
+
+  const noPruneSession = summarySession(toolSessionEvents())
+  const noPrunePruner = fakePruner('PRUNED_MARKER')
+  assert.equal(pruneBeforeCompaction('no-prune', noPrunePruner, noPruneSession), false)
+  assert.equal(noPrunePruner.calls, 0)
+  assert.ok(JSON.stringify(buildSummarizationInput(noPruneSession, [1, 2])).includes('RAW_TOOL_OUTPUT'))
+
+  // 没有修剪器时三档都不应报错
+  assert.equal(pruneBeforeCompaction('legacy', undefined, legacySession), false)
+})
+
+test('压缩后冷却：同一 turn 内不再裁剪/压缩，跨 turn 恢复', () => {
+  // 压缩提交置位
+  assert.equal(nextCooldownState(false, 'compaction/commit'), true)
+  // 同一 turn 内的其它事件保持冷却
+  assert.equal(nextCooldownState(true, 'assistant/message'), true)
+  assert.equal(nextCooldownState(true, 'tool/result'), true)
+  // 下一次 turn/start 解除
+  assert.equal(nextCooldownState(true, 'turn/start'), false)
+  assert.equal(nextCooldownState(false, 'turn/start'), false)
+})
+
+test('compaction-math: retainRatio 必须严格小于 thresholdRatio（0.10~0.16 为建议区间）', () => {
+  assert.ok(resolveSpec({ windowSize: 262144, retainRatio: 0.1 }).retainTokens > 0)
+  assert.ok(resolveSpec({ windowSize: 262144, retainRatio: 0.16 }).retainTokens > 0)
+  assert.throws(() => resolveSpec({ windowSize: 131072, thresholdRatio: 0.2, retainRatio: 0.3 }), /retainRatio/)
 })
 
 // ---------------------------------------------------------------------------
