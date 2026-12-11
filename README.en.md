@@ -72,7 +72,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
    | :- | :- |
    | llama.cpp directory | Folder containing the llama-server executable; required |
    | Port | Default 55555; written into the provider baseURL by Add to model list |
-   | API key | Blank = no auth (loopback only); a placeholder auth header is written either way (client protocol requirement) |
+   | API key | Single source: `apiKey` in `local-llm.config.json`; it is stored under the credential ref `DSH_LOCAL_LLM_API_KEY` and the provider names it via `apiKeyEnv` (no custom Authorization header). Blank = no auth (loopback only), with a protocol placeholder stripped by the proxy |
 
    <p align="center"><img src="images/setting-plug.png" width="420" alt="Settings → Local LLM (control page)"></p>
 

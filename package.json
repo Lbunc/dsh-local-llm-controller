@@ -22,7 +22,8 @@
   ],
   "icon": "./images/icon.svg",
   "scripts": {
-    "test": "node test/logic.test.mjs"
+    "test": "node test/logic.test.mjs",
+    "report": "node lib/report-cli.mjs"
   },
   "repository": {
     "type": "git",

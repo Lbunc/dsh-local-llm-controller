@@ -27,8 +27,12 @@ import {
   humanRequestLine,
   requestStatus,
   buildReportHtml,
+  providerAuthFields,
+  migrateProviderAuth,
+  PROVIDER_API_KEY_REF,
 } from '../lib/index.js'
 import LocalLlmService from '../lib/index.js'
+import { serverEvents, serverLogParts } from '../lib/report-cli.mjs'
 import { marginTokens, resolveSpec, summaryCallBudget } from '../lib/compaction-math.js'
 import { selectCompactableRange } from '../lib/compaction.js'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
@@ -80,14 +84,42 @@ test('defaultPresetArgs: 只含通用参数，不针对特定模型做调优', (
   const fast = defaultPresetArgs('text:fast')
   for (const f of ['-ngl', '-fa', '-t', '-tb', '-np', '--cache-type-k', '--cache-type-v',
                    '--temp', '--top-k', '--top-p', '--min-p', '--repeat-penalty',
-                   '--presence-penalty', '--reasoning-budget', '-c']) {
+                   '--presence-penalty', '-c']) {
     assert.ok(argValue(fast, f) !== null, `默认参数缺少 ${f}`)
   }
 })
 
-test('defaultPresetArgs: 思考预算默认 8192（8 组一致，必须是具体值）', () => {
+test('defaultPresetArgs: 四种组合同一模板，只有 -c 不同，--metrics 开关收尾', () => {
+  const flags = ['-ngl', '-fa', '-t', '-tb', '-np', '--cache-type-k', '--cache-type-v',
+    '--temp', '--top-k', '--top-p', '--min-p', '--repeat-penalty', '--presence-penalty',
+    '-c', '--metrics']
   for (const g of PRESET_GROUPS) {
-    assert.equal(argValue(defaultPresetArgs(g), '--reasoning-budget'), '8192')
+    const rows = defaultPresetArgs(g)
+    assert.deepEqual(rows.map((r) => r.flag), flags, `${g} 默认行顺序不一致`)
+    assert.equal(rows[rows.length - 1].switch, true, `${g} --metrics 必须是开关`)
+    assert.deepEqual(buildPresetArgv(rows).slice(-1), ['--metrics'], `${g} --metrics 未实际发出`)
+    assert.equal(argValue(rows, '-c'), g.indexOf('long') >= 0 ? '131072' : '32768')
+    assert.equal(argValue(rows, '--reasoning-budget'), null)
+    assert.equal(argValue(rows, '--slots'), null)
+  }
+})
+
+test('defaultPresetArgs: 不残留 -ctk/-ctv 短写法', () => {
+  for (const g of PRESET_GROUPS) {
+    const flags = defaultPresetArgs(g).map((r) => r.flag)
+    assert.ok(!flags.includes('-ctk') && !flags.includes('-ctv'), `${g} 仍含旧短写法`)
+    assert.ok(flags.includes('--cache-type-k') && flags.includes('--cache-type-v'))
+  }
+})
+
+test('normalizePresets: 首次安装四组行一致，仅 -c 随预设', () => {
+  const p = normalizePresets({})
+  const flagSets = PRESET_GROUPS.map((g) => p[g].map((r) => r.flag).join(','))
+  assert.equal(new Set(flagSets).size, 1)
+  for (const g of PRESET_GROUPS) {
+    assert.equal(argValue(p[g], '-c'), g.indexOf('long') >= 0 ? '131072' : '32768')
+    assert.equal(p[g].some((r) => r.flag === '--metrics' && r.switch === true), true)
+    assert.equal(p[g].some((r) => r.flag === '--slots'), false)
   }
 })
 
@@ -507,6 +539,103 @@ test('run 文件命名与保留：只留当前与上一次启动，两个产物�
   }
 })
 
+test('run 保留：serverLogKeep 与 requestLogKeep 分别生效，互不牵连', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-run-keep-'))
+  try {
+    for (const id of ['20261210-100000', '20261211-080000', '20261211-090000', '20261211-100000', '20261211-110000']) {
+      fs.writeFileSync(path.join(dir, 'llama-server-' + id + '.log'), 's')
+      fs.writeFileSync(path.join(dir, 'requests-' + id + '.jsonl'), 'j')
+    }
+    cleanupOldRuns(dir, '20261211-120000', { serverKeep: 2, requestKeep: 4 })
+    const left = fs.readdirSync(dir).sort()
+    const server = left.filter((f) => f.startsWith('llama-server-'))
+    const request = left.filter((f) => f.startsWith('requests-'))
+    // server 2 = current + newest previous; request 4 = current + 3 previous
+    assert.deepEqual(server, ['llama-server-20261211-110000.log'])
+    assert.deepEqual(request, [
+      'requests-20261211-090000.jsonl',
+      'requests-20261211-100000.jsonl',
+      'requests-20261211-110000.jsonl',
+    ])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('run 保留：keep=1 只留当前 run；非法值回退到 2', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-run-keep2-'))
+  try {
+    for (const id of ['20261211-090000', '20261211-100000', '20261211-110000']) {
+      fs.writeFileSync(path.join(dir, 'llama-server-' + id + '.log'), 's')
+      fs.writeFileSync(path.join(dir, 'requests-' + id + '.jsonl.part2'), 'j')
+    }
+    cleanupOldRuns(dir, '20261211-120000', { serverKeep: 1, requestKeep: 1 })
+    assert.deepEqual(fs.readdirSync(dir).sort(), [])
+
+    for (const id of ['20261211-090000', '20261211-100000', '20261211-110000']) {
+      fs.writeFileSync(path.join(dir, 'llama-server-' + id + '.log'), 's')
+    }
+    // 0 / 负数 / 小数的 keep 不当作“只留当前”，统一回退 2
+    cleanupOldRuns(dir, '20261211-120000', { serverKeep: 0, requestKeep: -3 })
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['llama-server-20261211-110000.log'])
+    cleanupOldRuns(dir, '20261211-120000', { serverKeep: 2.5, requestKeep: NaN })
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['llama-server-20261211-110000.log'])
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('normalizeLogging: 保留份数只接受正整数，其它值回退默认', () => {
+  const a = normalizeLogging({ serverLogKeep: 0, requestLogKeep: 2.5 }, '/models')
+  assert.equal(a.serverLogKeep, 5)
+  assert.equal(a.requestLogKeep, 10)
+  const b = normalizeLogging({ serverLogKeep: -4, requestLogKeep: '3' }, '/models')
+  assert.equal(b.serverLogKeep, 5)
+  assert.equal(b.requestLogKeep, 3)
+  const c = normalizeLogging({ serverLogKeep: 1, requestLogKeep: 7 }, '/models')
+  assert.equal(c.serverLogKeep, 1)
+  assert.equal(c.requestLogKeep, 7)
+})
+
+test('report-cli: --server-log 自动合并同一 run 的 .part2/.part3 分片', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-log-parts-'))
+  try {
+    const base = path.join(dir, 'llama-server-20261211-142435.log')
+    fs.writeFileSync(base, '[2026-12-11T06:24:00.000Z] srv llama_server: n_ctx_slot = 262144\n')
+    fs.writeFileSync(base + '.part2',
+      '[2026-12-11T06:29:18.575Z] srv slot: selected slot by LCP similarity, f_sim_best = 0.969 (> 0.100 thold), f_keep = 0.973\n')
+    fs.writeFileSync(base + '.part3', '[2026-12-11T06:59:01.017Z] srv slot: n_ctx_slot = 1\n')
+
+    assert.deepEqual(serverLogParts(base), [base, base + '.part2', base + '.part3'])
+    // 从中间分片指进来也要回溯到 part1
+    assert.deepEqual(serverLogParts(base + '.part2'), [base, base + '.part2', base + '.part3'])
+
+    const ev = serverEvents(base)
+    assert.equal(ev.files.length, 3)
+    // n_ctx_slot 取首次出现，后面的 verbose 重复行不会把它覆盖
+    assert.equal(ev.contextWindow, 262144)
+    assert.equal(ev.selects.length, 1)
+    assert.equal(ev.selects[0].fSim, 0.969)
+    assert.equal(ev.selects[0].fKeep, 0.973)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('report-cli: 分片必须连续，缺号即停止，不会误读别的 run', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-log-parts2-'))
+  try {
+    const base = path.join(dir, 'llama-server-20261211-142435.log')
+    fs.writeFileSync(base, '[2026-12-11T06:24:00.000Z] srv llama_server: n_ctx_slot = 8192\n')
+    fs.writeFileSync(base + '.part3', '[2026-12-11T06:59:00.000Z] srv slot: n_ctx_slot = 1\n')
+    assert.deepEqual(serverLogParts(base), [base])
+    assert.equal(serverEvents(base).files.length, 1)
+    assert.equal(serverEvents(base).contextWindow, 8192)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('snapshot 30 天清理：旧文件删除，新文件保留', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-snap-cleanup-'))
   try {
@@ -757,6 +886,104 @@ test('addProviders: 每次调用重新 resolveConfig，手工改文件后立即�
   }
 })
 
+test('provider auth: 有密钥时只写 apiKeyEnv，不再写 Authorization 头', () => {
+  assert.deepEqual(providerAuthFields('114514', true), { apiKeyEnv: PROVIDER_API_KEY_REF })
+  assert.equal('headers' in providerAuthFields('114514', true), false)
+  assert.deepEqual(providerAuthFields('114514', false), { headers: { authorization: 'Bearer 114514' } })
+  assert.deepEqual(providerAuthFields('', true), { headers: { authorization: 'Bearer dsh-local-llm' } })
+})
+
+test('migrateProviderAuth: 移除旧头、保留其他头、幂等', () => {
+  const p = {
+    apiKey: 'legacy-direct-field',
+    apiKeyEnv: undefined,
+    headers: { authorization: 'Bearer 114514', 'x-extra': '1' },
+  }
+  assert.equal(migrateProviderAuth(p, '114514', true), true)
+  assert.equal(p.apiKeyEnv, PROVIDER_API_KEY_REF)
+  assert.equal('apiKey' in p, false)
+  assert.deepEqual(p.headers, { 'x-extra': '1' })
+  assert.equal(migrateProviderAuth(p, '114514', true), false)
+  assert.equal(p.apiKeyEnv, PROVIDER_API_KEY_REF)
+  assert.deepEqual(p.headers, { 'x-extra': '1' })
+})
+
+test('_migrateProviderSecret: 存量 authorization 头迁到 apiKeyEnv 且幂等', async () => {
+  const stored = []
+  const mutations = []
+  let provider = {
+    displayName: 'Local LLM',
+    headers: { authorization: 'Bearer 114514', 'x-extra': '1' },
+  }
+  const svc = Object.create(LocalLlmService.prototype)
+  svc.CFG = { apiKey: '', settingsNs: 'llm-pi-ai' }
+  svc.ctx = {
+    get: (name) => name === 'credentials' ? {
+      set: async (ref, value) => { stored.push([ref, value]) },
+      unset: async () => {},
+      resolve: async () => stored.length ? { value: stored[stored.length - 1][1] } : undefined,
+    } : undefined,
+    settings: {
+      describe: () => [{ ns: 'llm-pi-ai', revision: 1, value: { providers: { 'dsh-local': provider } } }],
+      mutate: async (ns, ops) => { mutations.push(ops[0].value); provider = ops[0].value['dsh-local'] },
+    },
+  }
+  await svc._migrateProviderSecret()
+  assert.deepEqual(stored, [[PROVIDER_API_KEY_REF, '114514']])
+  assert.equal(provider.apiKeyEnv, PROVIDER_API_KEY_REF)
+  assert.deepEqual(provider.headers, { 'x-extra': '1' })
+  const first = mutations.length
+  await svc._migrateProviderSecret()
+  assert.equal(mutations.length, first)
+})
+
+test('addProviders: 密钥写入凭据服务，provider 结构无自定义 Authorization', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-provider-auth-'))
+  const slotDir = path.join(home, 'models')
+  fs.mkdirSync(slotDir)
+  const prev = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    fs.writeFileSync(path.join(home, 'local-llm.config.json'), JSON.stringify({
+      llamaDir: slotDir,
+      apiKey: '114514',
+      settingsNs: 'llm-pi-ai',
+      slots: {
+        a: {
+          dir: slotDir, file: 'model.gguf', alias: 'alpha',
+          presets: { 'text:fast': [{ flag: '-c', value: '32768', switch: false }] },
+        },
+        b: { dir: slotDir, file: '', alias: '', presets: {} },
+      },
+    }, null, 2), 'utf8')
+    const stored = []
+    let mutated = null
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.config = {}
+    svc.status = 'stopped'
+    svc.ctx = {
+      get: (name) => name === 'credentials' ? {
+        set: async (ref, value) => { stored.push([ref, value]) },
+        unset: async () => {},
+      } : undefined,
+      settings: {
+        describe: () => [{ ns: 'llm-pi-ai', revision: 1, value: { providers: {} } }],
+        mutate: async (ns, ops) => { mutated = ops[0].value },
+      },
+    }
+    await svc.addProviders()
+    assert.deepEqual(stored, [[PROVIDER_API_KEY_REF, '114514']])
+    const provider = mutated['dsh-local']
+    assert.equal(provider.apiKeyEnv, PROVIDER_API_KEY_REF)
+    assert.equal('headers' in provider, false)
+    assert.equal('apiKey' in provider, false)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prev
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('D2: 多分片只有首片可选，显示名不带分片后缀', () => {
   assert.deepEqual(modelShardInfo('m-00001-of-00002.gguf'), { part: 1, total: 2 })
   assert.equal(isSelectableModelFile('m-00001-of-00002.gguf'), true)
@@ -875,3 +1102,267 @@ test('SplitLog: 单次超大写入也会切到 part2/part3', () => {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('buildReportHtml: 逐请求表、事件时间轴、归因、浪费排行与诊断降级', () => {
+  const at = (s) => Date.parse('2026-12-11T00:00:' + String(s).padStart(2, '0') + 'Z')
+  const req = (id, purpose, start, end, prompt, cached, extra = {}) => ({
+    kind: 'request', requestId: id, purpose, session: 's1',
+    startedAt: new Date(at(start)).toISOString(), endedAt: new Date(at(end)).toISOString(),
+    promptTokens: prompt, cachedTokens: cached, newPromptTokens: prompt - cached,
+    prefillMs: extra.prefillMs ?? 1000, status: extra.status || 'normal',
+    toolSchemaHash: extra.toolSchemaHash, maxTokens: extra.maxTokens,
+  })
+  const records = [
+    req('title-1', 'session-title', 0, 1, 200, 0),
+    req('normal-1', 'normal', 2, 10, 5000, 0),
+    req('review-1', 'auto-review', 11, 12, 3000, 0),
+    req('normal-prune', 'normal', 13, 20, 5000, 0),
+    req('comp-1', 'compaction', 21, 25, 10000, 0),
+    req('comp-2', 'compaction', 26, 30, 10000, 0),
+    req('normal-compacted', 'normal', 31, 35, 6000, 0),
+    req('normal-hit', 'normal', 36, 40, 7000, 7000),
+    req('review-cancel', 'auto-review', 41, 42, 4000, 0, { status: 'cancel' }),
+  ]
+  const events = [
+    { type: 'compaction/prune', time: at(12), seq: 40, data: { shadowedSeqs: [39], shadowedTokenCount: 5000 } },
+    { type: 'compaction/start', time: at(21), data: { compactionId: 'c1' } },
+    { type: 'compaction/end', time: at(25), data: { compactionId: 'c1' } },
+  ]
+  const html = buildReportHtml(records, {
+    generatedAt: new Date(at(50)).toISOString(), source: 'fixture.jsonl',
+    contextWindow: 32768, events,
+  })
+  assert.ok(html.includes('id="reqTable"'))
+  assert.ok(html.includes('prune 重算'))
+  assert.ok(html.includes('压缩重复全量'))
+  assert.ok(html.includes('wastedPrefillMs'))
+  assert.ok(html.includes('toolSchemaHash'))
+  assert.ok(html.includes('算术平均命中率'))
+  assert.ok(html.includes('Token 加权命中率'))
+  assert.ok(html.includes('4. 零命中浪费成本 Top 10'))
+  assert.ok(html.includes('7. prefill / decode 吞吐时序'))
+  assert.ok(html.includes('data-zero="1"'))
+  assert.ok(html.includes('data-reason="prune"'))
+  assert.ok(html.includes('data-reason="duplicate-compaction"'))
+  assert.ok(html.includes('data-session="s1"'))
+  assert.ok(html.includes('type="application/json"'))
+  assert.ok(html.includes('promptPrefixHash'))
+  assert.ok(html.includes('—'))
+  assert.ok(!html.includes('SECRET_PROMPT_BODY'))
+  assert.ok(!html.includes('cdn.'))
+  assert.ok(!/<script[^>]+src=/.test(html))
+})
+
+test('buildReportHtml: 接受 session 原始数字时间且无事件时降级', () => {
+  const t = Date.parse('2026-12-11T01:00:00Z')
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'r1', purpose: 'normal', session: 's2',
+    startedAt: new Date(t).toISOString(), endedAt: new Date(t + 1000).toISOString(),
+    promptTokens: 1000, cachedTokens: 0, newPromptTokens: 1000, prefillMs: 500,
+  }], { events: [{ type: 'compaction/prune', time: t - 1000, seq: 7, data: { shadowedTokenCount: 300 } }] })
+  assert.ok(html.includes('prune #7'))
+  assert.ok(html.includes('事件与请求按同一时间轴对齐'))
+})
+
+function throughputSvg(html) {
+  const m = /<svg viewBox="0 0 960 \d+" role="img" aria-label="prefill 与 decode 吞吐时序">([\s\S]*?)<\/svg>/.exec(html)
+  assert.ok(m, 'throughput svg must exist')
+  return m[1]
+}
+
+test('吞吐图：prefill 与 decode 各自独立纵轴，量级差 10 倍也可见', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const rec = (id, start, prompt, prefillMs, completion, decodeMs, extra = {}) => ({
+    kind: 'request', requestId: id, purpose: 'normal', session: 's1',
+    startedAt: at(start), endedAt: at(start + 1),
+    promptTokens: prompt, cachedTokens: 0, newPromptTokens: prompt,
+    prefillMs, completionTokens: completion, decodeMs, status: 'normal', ...extra,
+  })
+  const html = buildReportHtml([
+    rec('a', 0, 100000, 200000, 1000, 20000), // prefill 500 t/s, decode 50 t/s
+    rec('b', 60, 20000, 20000, 500, 10000), // prefill 1000 t/s, decode 50 t/s
+  ], { generatedAt: at(120) })
+  const svg = throughputSvg(html)
+  // two panels, each with its own caption and peak
+  assert.ok(svg.includes('prefill t/s'))
+  assert.ok(svg.includes('decode t/s'))
+  assert.ok(svg.includes('peak 1000 t/s'))
+  assert.ok(svg.includes('peak 50 t/s'))
+  // fully dynamic: prefill peak 1000 → step 200, top tick 1,200 (one step of
+  // headroom); decode peak 50 → step 10, top tick 60. No shared axis, no fixed
+  // 1,500 / 150 floor.
+  assert.ok(svg.includes('>1,200</text>'))
+  assert.ok(svg.includes('>1,000</text>'))
+  assert.ok(svg.includes('>200</text>'))
+  assert.ok(svg.includes('>60</text>'))
+  assert.ok(svg.includes('>20</text>'))
+  assert.ok(!svg.includes('>1,500</text>'))
+  assert.ok(!svg.includes('>150</text>'))
+  // point tooltips carry the same numbers the axis/peak use
+  assert.ok(svg.includes('prefill 500.0 t/s（100,000 新算 tok / 200.00s）'))
+  assert.ok(svg.includes('decode 50.0 t/s（1,000 输出 tok / 20.00s）'))
+  assert.ok(html.includes('纵轴按各序列峰值动态取 1/2/5 取整刻度'))
+  assert.ok(html.includes('prefill 0–1,200（步长 200）'))
+  assert.ok(html.includes('decode 0–60（步长 10）'))
+})
+
+test('吞吐图：纵轴随峰值动态放大，峰值超过任何旧上限也不丢点', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const rec = (id, start, prompt, prefillMs, completion, decodeMs) => ({
+    kind: 'request', requestId: id, purpose: 'normal', session: 's1',
+    startedAt: at(start), endedAt: at(start + 1),
+    promptTokens: prompt, cachedTokens: 0, newPromptTokens: prompt,
+    prefillMs, completionTokens: completion, decodeMs, status: 'normal',
+  })
+  // prefill 1800 t/s, decode 200 t/s
+  const html = buildReportHtml([
+    rec('hot', 0, 180000, 100000, 4000, 20000),
+    rec('cold', 60, 20000, 20000, 500, 10000),
+  ], { generatedAt: at(120) })
+  const svg = throughputSvg(html)
+  assert.ok(svg.includes('peak 1800 t/s'))
+  assert.ok(svg.includes('peak 200 t/s'))
+  // 1800 → step 500, top tick 2,500 (peak in the 2,000–2,500 cell, one full
+  // step of headroom); 200 → step 50, top 250
+  assert.ok(svg.includes('>2,500</text>'))
+  assert.ok(svg.includes('>250</text>'))
+  assert.ok(html.includes('prefill 0–2,500（步长 500）'))
+  assert.ok(html.includes('decode 0–250（步长 50）'))
+  assert.ok(html.includes('未裁剪任何点'))
+  // both series keep both points
+  assert.equal((svg.match(/<circle/g) || []).length, 4)
+})
+
+test('吞吐图：峰值很低时仍有足够刻度，图线不贴顶', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const rec = (id, start, prompt, prefillMs, completion, decodeMs) => ({
+    kind: 'request', requestId: id, purpose: 'normal', session: 's1',
+    startedAt: at(start), endedAt: at(start + 1),
+    promptTokens: prompt, cachedTokens: 0, newPromptTokens: prompt,
+    prefillMs, completionTokens: completion, decodeMs, status: 'normal',
+  })
+  // prefill 7 t/s, decode 3 t/s
+  const html = buildReportHtml([
+    rec('slow', 0, 70, 10000, 30, 10000),
+  ], { generatedAt: at(20) })
+  const svg = throughputSvg(html)
+  // 7 → step 2, top 10; 3 → step 1, top 4 — peak strictly below the top tick
+  assert.ok(svg.includes('>10</text>'))
+  assert.ok(svg.includes('>8</text>'))
+  assert.ok(svg.includes('>4</text>'))
+  assert.ok(svg.includes('>3</text>'))
+  assert.ok(html.includes('prefill 0–10（步长 2）'))
+  assert.ok(html.includes('decode 0–4（步长 1）'))
+  // at least 4 gridlines per panel → 8 + 1 dashed zero line etc., never a
+  // two-line degenerate axis
+  assert.ok((svg.match(/text-anchor="end" font-size="10"/g) || []).length >= 9)
+})
+
+test('吞吐图：prefill 用新算 token 作分子，缓存命中不会把吞吐虚高百倍', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'cached', purpose: 'normal', session: 's1',
+    startedAt: at(0), endedAt: at(1),
+    promptTokens: 100000, cachedTokens: 99000, newPromptTokens: 1000,
+    prefillMs: 2000, completionTokens: 900, decodeMs: 9000, status: 'normal',
+  }], { generatedAt: at(2) })
+  const svg = throughputSvg(html)
+  // 1000 new tokens / 2 s = 500 t/s; using the whole 100k prompt would print 50,000
+  assert.ok(svg.includes('500.0 t/s（1,000 新算 tok / 2.00s）'))
+  assert.ok(!svg.includes('50,000 t/s'))
+  assert.ok(svg.includes('peak 500 t/s'))
+})
+
+test('吞吐图：取消/超时/错误请求与空值、零值不参与缩放', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const rec = (id, start, extra) => ({
+    kind: 'request', requestId: id, purpose: 'normal', session: 's1',
+    startedAt: at(start), endedAt: at(start + 1),
+    promptTokens: 10000, cachedTokens: 0, newPromptTokens: 10000,
+    prefillMs: 20000, completionTokens: 200, decodeMs: 4000, status: 'normal', ...extra,
+  })
+  const html = buildReportHtml([
+    rec('live', 0, {}), // prefill 500 t/s, decode 50 t/s
+    rec('canceled', 30, { status: 'cancel', promptTokens: 900000, prefillMs: 1000, completionTokens: 0, decodeMs: 1000 }),
+    rec('no-completion', 60, { completionTokens: null }), // decode point must be dropped
+    rec('zero-prefill', 90, { prefillMs: 0 }), // prefill point must be dropped
+  ], { generatedAt: at(120) })
+  const svg = throughputSvg(html)
+  // canceled request would otherwise be 900,000 t/s and blow up the axis
+  assert.ok(!svg.includes('900,000'))
+  assert.ok(!svg.includes('900000'))
+  assert.ok(svg.includes('peak 500 t/s'))
+  assert.ok(svg.includes('peak 50 t/s'))
+  assert.ok(html.includes('已排除 1 条取消/超时/错误请求'))
+  // one prefill point and two decode points remain
+  assert.equal((svg.match(/prefill \d/g) || []).length >= 1, true)
+})
+
+test('吞吐图：某一序列完全没有有效值时不伪造 0 点', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'p1', purpose: 'normal', session: 's1',
+    startedAt: at(0), endedAt: at(1), promptTokens: 5000, cachedTokens: 0, newPromptTokens: 5000,
+    prefillMs: 10000, completionTokens: null, decodeMs: null, status: 'normal',
+  }], { generatedAt: at(2) })
+  const svg = throughputSvg(html)
+  assert.ok(svg.includes('无有效数据'))
+  assert.ok(svg.includes('peak 500 t/s'))
+})
+
+test('主请求 0 命中：服务端已找到相似缓存时归因为“候选可复用但全量算”', () => {
+  const at = '2026-12-11T06:29:18.552Z'
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'r6', purpose: 'normal', session: 's1',
+    startedAt: '2026-12-11T06:27:48.130Z', endedAt: '2026-12-11T06:29:17.500Z',
+    promptTokens: 32268, cachedTokens: 18613, newPromptTokens: 13655,
+    prefillMs: 25666, completionTokens: 4617, decodeMs: 63680, status: 'normal',
+  }, {
+    kind: 'request', requestId: 'r7', purpose: 'normal', session: 's1',
+    startedAt: at, endedAt: '2026-12-11T06:31:24.500Z',
+    promptTokens: 37054, cachedTokens: 0, newPromptTokens: 37054,
+    prefillMs: 64330, completionTokens: 4074, decodeMs: 63680, status: 'normal',
+    fSim: 0.969, fKeep: 0.973,
+  }], { events: [] })
+  assert.ok(html.includes('候选可复用但全量算'))
+  assert.ok(html.includes('data-reason="server-cache-miss"'))
+  assert.ok(html.includes('f_sim 0.969'))
+  assert.ok(html.includes('f_keep 0.973'))
+  assert.ok(html.includes('>fSim</th>'))
+  assert.ok(html.includes('0.969'))
+})
+
+test('投机解码卡片：按 draft token 加权，并注明覆盖条数与总 draft 数', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const rec = (id, start, prompt, draftN, draftAccepted, extra = {}) => ({
+    kind: 'request', requestId: id, purpose: 'normal', session: 's1',
+    startedAt: at(start), endedAt: at(start + 1),
+    promptTokens: prompt, cachedTokens: 0, newPromptTokens: prompt,
+    prefillMs: 1000, completionTokens: 100, decodeMs: 2000, status: 'normal',
+    draftN, draftAccepted, ...extra,
+  })
+  const html = buildReportHtml([
+    rec('a', 0, 1000, 100, 60), // 60%
+    rec('b', 10, 2000, 300, 150), // 50%
+    rec('c', 20, 3000, 0, 0), // draft_n = 0 → 不参与
+  ], { generatedAt: at(30) })
+  // 加权 = (60+150)/(100+300) = 52.5%，不是算术平均 (60+50)/2 = 55%
+  assert.ok(html.includes('投机解码平均接受率'))
+  assert.ok(html.includes('52.5%'))
+  assert.ok(html.includes('按 token 加权 · 覆盖 2 条请求 · 400 draft tokens'))
+  assert.ok(!html.includes('55.0%'))
+})
+
+test('投机解码卡片：没有 draft 数据时显示 — 并说明原因', () => {
+  const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'a', purpose: 'normal', session: 's1',
+    startedAt: at(0), endedAt: at(1), promptTokens: 1000, cachedTokens: 0, newPromptTokens: 1000,
+    prefillMs: 1000, completionTokens: 100, decodeMs: 2000, status: 'normal',
+  }], { generatedAt: at(2) })
+  assert.ok(html.includes('投机解码平均接受率'))
+  assert.ok(html.includes('无投机解码数据（日志缺 draft_n / draft_n_accepted）'))
+  const card = /<div class="card"><div class="k">投机解码平均接受率<\/div><div class="v">([^<]*)<\/div>/.exec(html)
+  assert.equal(card[1], '—')
+})
+
