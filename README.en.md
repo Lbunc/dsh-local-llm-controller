@@ -77,12 +77,13 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
    <p align="center"><img src="images/setting-plug.png" width="420" alt="Settings → Local LLM (control page)"></p>
 
 2. **Slots**: enter a model folder path for each of slots A / B (containing the model GGUFs; add an mmproj for vision), then click Save config.
-3. **Add to model list**: after saving, all model GGUFs in the folder become candidate bubbles (mmproj never appears — it is wired automatically in vision mode). Pick one, save, then click Add to model list. The model name is derived from the file name; rename on the Settings → Models page if needed. Entries re-sync to the active preset group on every start (switch fast/long and restart to update), with these values:
+3. **Add to model list**: after saving, all model GGUFs in the folder become candidate bubbles (mmproj never appears — it is wired automatically in vision mode). Pick one, save, then click Add to model list. The model name is derived from the file name; rename on the Settings → Models page if needed. Entries re-sync to the active preset group on every start (switch slot/mode or fast/long and restart to update), with these values:
 
    | Written entry | Value |
    | :- | :- |
    | contextWindow | The slot's fast-group -c value |
    | maxTokens | One quarter of that -c value (reduced from one half in v2.1.2: an oversized reservation crushes the compaction threshold — see "Local compaction engine") |
+   | input | Input modalities of the slot's current mode: `text` for a text slot, `text` + `image` for a vision slot (updated after switching slot/mode and starting) |
 
    > **Reasoning-effort mapping**: the written model entry carries four `reasoningEfforts` tiers; the default tier is `high`, which passes `xhigh` to the model. Full mapping: `off → none`, `low → low`, `medium → high`, `high → xhigh`. These values target Qwen-family chat templates (Qwen4 accepts only `xhigh/high/low/off`). Other templates may accept different values — edit the entry's actual passed value on the DSH Models page; the plugin does not overwrite manual edits there.
 

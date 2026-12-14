@@ -15,6 +15,7 @@ import {
   normalizePresets,
   argValue,
   maxTokensFor,
+  inputModalitiesFor,
   normalizeLogging,
   mergeConfig,
   extractUsage,
@@ -292,6 +293,13 @@ test('maxTokensFor: null on absent or non-positive -c — caller keeps stored va
   assert.equal(maxTokensFor([{ flag: '-c', value: '' }]), null)
   assert.equal(maxTokensFor([{ flag: '-c', value: 'abc' }]), null)
   assert.equal(maxTokensFor([{ flag: '-c', value: '0' }]), null)
+})
+
+test('inputModalitiesFor: 文本档只声明文本，视觉档声明文本+图片', () => {
+  assert.deepEqual(inputModalitiesFor('text'), ['text'])
+  assert.deepEqual(inputModalitiesFor('vision'), ['text', 'image'])
+  assert.deepEqual(inputModalitiesFor(''), ['text'])
+  assert.deepEqual(inputModalitiesFor(undefined), ['text'])
 })
 
 // --- compaction-math: 比例阈值压缩引擎的预算推导 ---
@@ -1009,6 +1017,90 @@ test('migrateProviderAuth: 移除旧头、保留其他头、幂等', () => {
   assert.equal(migrateProviderAuth(p, '114514', true), false)
   assert.equal(p.apiKeyEnv, PROVIDER_API_KEY_REF)
   assert.deepEqual(p.headers, { 'x-extra': '1' })
+})
+
+test('syncProviderConfig: 切槽/切模式把模型条目的输入类型同步成文本或文本+图片', async () => {
+  let provider = {
+    displayName: 'Local LLM',
+    api: 'openai-completions',
+    baseURL: 'http://127.0.0.1:55555/v1',
+    defaultInput: ['text', 'image'],
+    models: [
+      { id: 'alpha', name: 'alpha', contextWindow: 32768, maxTokens: 8192 },
+      { id: 'beta', name: 'beta', contextWindow: 32768, maxTokens: 8192 },
+    ],
+  }
+  let revision = 1
+  const mutations = []
+  const svc = Object.create(LocalLlmService.prototype)
+  svc.CFG = {
+    port: 55555,
+    settingsNs: 'llm-pi-ai',
+    apiKey: '',
+    logging: null,
+    slots: {
+      a: {
+        alias: 'alpha',
+        presets: {
+          'text:fast': [{ flag: '-c', value: '32768' }],
+          'text:long': [{ flag: '-c', value: '131072' }],
+          'vision:fast': [{ flag: '-c', value: '32768' }],
+        },
+      },
+      b: {
+        alias: 'beta',
+        presets: {
+          'text:fast': [{ flag: '-c', value: '32768' }],
+          'vision:fast': [{ flag: '-c', value: '32768' }],
+        },
+      },
+    },
+  }
+  svc.ctx = {
+    settings: {
+      describe: () => [{ ns: 'llm-pi-ai', revision, value: { providers: { 'dsh-local': provider } } }],
+      mutate: async (ns, ops) => {
+        mutations.push(JSON.parse(JSON.stringify(ops[0].value['dsh-local'])))
+        provider = ops[0].value['dsh-local']
+        revision += 1
+      },
+    },
+  }
+  const sync = async (slot, mode, preset) => {
+    const before = mutations.length
+    svc.slot = slot
+    svc.mode = mode
+    svc.preset = preset
+    svc.syncProviderConfig()
+    await new Promise((r) => setTimeout(r, 0))
+    return mutations.length - before
+  }
+  const entry = (id) => provider.models.find((m) => m.id === id)
+
+  // 文本档槽位 A：条目只声明文本，视觉槽条目不动（仍继承 provider 默认）。
+  assert.equal(await sync('a', 'text', 'fast'), 1)
+  assert.deepEqual(entry('alpha').input, ['text'])
+  assert.equal('input' in entry('beta'), false)
+  assert.deepEqual(provider.defaultInput, ['text', 'image'])
+
+  // 同一槽切到视觉档：条目变成文本+图片。
+  assert.equal(await sync('a', 'vision', 'fast'), 1)
+  assert.deepEqual(entry('alpha').input, ['text', 'image'])
+
+  // 值未变时不再写设置（幂等）。
+  assert.equal(await sync('a', 'vision', 'fast'), 0)
+
+  // 切到槽位 B（视觉档）：B 的条目同步，A 的条目保持上次结果。
+  assert.equal(await sync('b', 'vision', 'fast'), 1)
+  assert.deepEqual(entry('beta').input, ['text', 'image'])
+  assert.deepEqual(entry('alpha').input, ['text', 'image'])
+
+  // 回到槽位 A 文本档 + 长上下文：输入类型与 -c 派生值一起回到文本档。
+  assert.equal(await sync('a', 'text', 'long'), 1)
+  assert.deepEqual(entry('alpha').input, ['text'])
+  assert.equal(entry('alpha').contextWindow, 131072)
+  assert.equal(entry('alpha').maxTokens, 32768)
+  assert.deepEqual(entry('beta').input, ['text', 'image'])
 })
 
 test('_migrateProviderSecret: 存量 authorization 头迁到 apiKeyEnv 且幂等', async () => {
