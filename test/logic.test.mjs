@@ -26,14 +26,25 @@ import {
   cleanupOldRuns,
   cleanupOldSnapshots,
   humanRequestLine,
+  nearestCheckpoint,
   requestStatus,
   buildReportHtml,
   providerAuthFields,
   migrateProviderAuth,
   PROVIDER_API_KEY_REF,
+  listSessions,
+  resolveSingleSessionReport,
+  sessionIdSuffix,
 } from '../lib/index.js'
 import LocalLlmService from '../lib/index.js'
-import { serverEvents, serverLogParts } from '../lib/report-cli.mjs'
+import { createCtxLogParser } from '../lib/ctx-log.js'
+import {
+  serverEvents,
+  serverLogParts,
+  ctxRecordsFromServerLog,
+  selectCtxRecords,
+  parseArgs,
+} from '../lib/report-cli.mjs'
 import { marginTokens, resolveSpec, summaryCallBudget } from '../lib/compaction-math.js'
 import {
   selectCompactableRange,
@@ -795,6 +806,94 @@ test('humanRequestLine: 一行含用途、缓存/新算、tps、draft、TTFB、�
   assert.ok(!line.includes('\n'))
 })
 
+test('humanRequestLine: ctx 检查点——普通行加数量+位置，压缩行追加读取检查点+距离', () => {
+  const base = {
+    ts: '2026-12-11T07:30:12.000Z', session: 's1',
+    promptTokens: 1000, cachedTokens: 0, newPromptTokens: 1000,
+    prefillMs: 100, decodeMs: 200, completionTokens: 10, status: 'normal',
+  }
+  // 普通请求：只有检查点数量+位置，不出现「读取检查点」
+  const normal = humanRequestLine({ ...base, purpose: 'normal' }, {
+    enabled: true, positions: [129, 3488, 14011], nearest: null, gap: null,
+  })
+  assert.ok(normal.includes('检查点=3 [129, 3,488, 14,011]'))
+  assert.ok(!normal.includes('读取检查点'))
+  // 压缩请求：额外显示读取的检查点与距离
+  const comp = humanRequestLine({ ...base, purpose: 'compaction' }, {
+    enabled: true, positions: [3488, 14011], nearest: 14011, gap: 24174,
+  })
+  assert.ok(comp.includes('检查点=2 [3,488, 14,011]'))
+  assert.ok(comp.includes('读取检查点=14,011（距 prompt 24,174 tokens）'))
+  // 未开启 -lv 4：检查点与读取检查点都显示 —
+  const off = humanRequestLine({ ...base, purpose: 'compaction' }, {
+    enabled: false, positions: [], nearest: null, gap: null,
+  })
+  assert.ok(off.includes('检查点=—'))
+  assert.ok(off.includes('读取检查点=—'))
+  // 不传 ctx：与旧行为一致，不出现任何检查点字段
+  const legacy = humanRequestLine({ ...base, purpose: 'normal' })
+  assert.ok(!legacy.includes('检查点'))
+})
+
+test('nearestCheckpoint: 取 ≤ tokens 的最大位置，否则 null', () => {
+  assert.equal(nearestCheckpoint([129, 3488, 14011], 14011), 14011)
+  assert.equal(nearestCheckpoint([129, 3488, 14011], 14000), 3488)
+  assert.equal(nearestCheckpoint([129, 3488, 14011], 100), null)
+  assert.equal(nearestCheckpoint([], 500), null)
+  assert.equal(nearestCheckpoint([129, 3488], null), null)
+  assert.equal(nearestCheckpoint(null, 500), null)
+})
+
+test('buildReportHtml: 第 8 区块「上下文与检查点随时间增长」渲染个数/位置切换，无数据省略', () => {
+  const records = [
+    { kind: 'request', requestId: 'g1', purpose: 'normal', session: 's1',
+      startedAt: '2026-12-14T15:00:00.000Z', endedAt: '2026-12-14T15:00:10.000Z',
+      promptTokens: 1000, cachedTokens: 0, newPromptTokens: 1000, prefillMs: 100, status: 'normal' },
+    { kind: 'request', requestId: 'g2', purpose: 'normal', session: 's1',
+      startedAt: '2026-12-14T15:01:00.000Z', endedAt: '2026-12-14T15:01:10.000Z',
+      promptTokens: 5000, cachedTokens: 0, newPromptTokens: 5000, prefillMs: 200, status: 'normal' },
+  ]
+  const ctxRecords = [
+    { kind: 'ctx-config', ts: '2026-12-14T14:58:00.000Z', max: 8, minSpacing: 8192 },
+    { kind: 'ctx-state', ts: '2026-12-14T14:59:00.000Z', positions: [129, 3488], detail: [], taskId: 1, cacheTable: [] },
+    { kind: 'ctx-state', ts: '2026-12-14T15:00:30.000Z', positions: [129, 3488, 14011], detail: [], taskId: 2, cacheTable: [] },
+  ]
+  const html = buildReportHtml(records, { ctxRecords, generatedAt: '2026-12-14T16:00:00.000Z' })
+  assert.ok(html.includes('8. 上下文与检查点随时间增长'))
+  assert.ok(html.includes('上下文 prompt tokens（左轴）'))
+  assert.ok(html.includes('检查点数量（右轴）'))
+  assert.ok(html.includes('aria-label="上下文与检查点随时间变化"'))
+  // 切换开关 + 检查点位置视图（token 同刻度散点，与上下文同一根轴）
+  assert.ok(html.includes('id="ctxTabPos"'))
+  assert.ok(html.includes('id="ctxTabCount"'))
+  assert.ok(html.includes('id="ctxViewPos"'))
+  assert.ok(html.includes('id="ctxViewCount" style="display:none"'))
+  assert.ok(html.includes('检查点位置（token，与上下文同刻度）'))
+  assert.ok(html.includes('aria-label="检查点位置与上下文（同刻度）"'))
+  assert.ok(html.includes('opacity="0.45"'))
+  assert.ok(html.includes('检查点位置 14,011 tok'))
+  // 有请求但无 ctx 记录：仍渲染（仅上下文曲线），并注明无检查点数据；无检查点则无切换开关
+  const noCtx = buildReportHtml(records, { generatedAt: '2026-12-14T16:00:00.000Z' })
+  assert.ok(noCtx.includes('8. 上下文与检查点随时间增长'))
+  assert.ok(noCtx.includes('仅显示上下文曲线'))
+  assert.ok(!noCtx.includes('id="ctxTabPos"'))
+  assert.ok(!noCtx.includes('检查点位置（token，与上下文同刻度）'))
+  // 请求缺 promptTokens 且无 ctx：第 8 区块整体省略
+  const noPrompt = buildReportHtml([
+    { kind: 'request', requestId: 'np', purpose: 'normal', session: 's1',
+      startedAt: '2026-12-14T15:00:00.000Z', status: 'normal' },
+  ], { generatedAt: '2026-12-14T16:00:00.000Z' })
+  assert.ok(!noPrompt.includes('8. 上下文与检查点随时间增长'))
+})
+
+test('ctx-log: state().enabled 反映是否见过 checkpoint 配置行', () => {
+  const parser = createCtxLogParser()
+  assert.equal(parser.state().enabled, false)
+  parser.feedLine('context checkpoints enabled, max = 8, min spacing = 8192')
+  assert.equal(parser.state().enabled, true)
+  assert.deepEqual(parser.state().positions, [])
+})
+
 test('buildReportHtml: 自包含、四块图表、不含 prompt 原文', () => {
   const html = buildReportHtml([
     {
@@ -858,6 +957,306 @@ test('run 日志：按启动命名、jsonl 与人读版成对、快照与报告�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('ctx-log: config + create/erase events update the checkpoint set and ctx-state', () => {
+  const records = []
+  const parser = createCtxLogParser({ onRecord: (rec) => records.push(rec) })
+  parser.feedLine('[2026-12-14T14:58:22.852Z] I srv load_model: context checkpoints enabled, max = 8, min spacing = 8192')
+  parser.feedLine('[2026-12-14T15:42:21.963Z] I slot create_check: id 0 | task 2127 | created context checkpoint 4 of 8 (pos_min = 14011, pos_max = 14011, n_tokens = 18008, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:42:21.964Z] I slot create_check: id 0 | task 2127 | created context checkpoint 5 of 8 (pos_min = 5892, pos_max = 5892, n_tokens = 9889, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:42:35.665Z] I slot create_check: id 0 | task 2127 | erasing context checkpoint too close to a later one (pos_min = 5892, pos_max = 5892, n_tokens = 9889, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T16:31:27.000Z] I slot create_check: id 0 | task 3784 | created context checkpoint 8 of 8 (pos_min = 9943, pos_max = 9943, n_tokens = 9944, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T16:31:28.022Z] W slot create_check: id 0 | task 3784 | erasing old context checkpoint (pos_min = 9943, pos_max = 9943, n_tokens = 9944, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T16:32:00.000Z] I slot create_check: id 0 | task 2876 | created context checkpoint 1 of 8 (pos_min = 3488, pos_max = 3488, n_tokens = 3489, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T16:32:01.000Z] I slot operator(): id 0 | task 2876 | erased invalidated context checkpoint (pos_min = 3488, pos_max = 3488, n_tokens = 3489, n_swa = 0, pos_next = 0, size = 71.522 MiB)')
+  parser.flush()
+
+  const config = records.find((r) => r.kind === 'ctx-config')
+  assert.equal(config.max, 8)
+  assert.equal(config.minSpacing, 8192)
+  assert.equal(config.ts, '2026-12-14T14:58:22.852Z')
+
+  const events = records.filter((r) => r.kind === 'ctx-event')
+  assert.deepEqual(events.map((e) => e.op), [
+    'create', 'create', 'erase-close', 'create', 'erase-old', 'create', 'erase-invalid',
+  ])
+  const create = events[0]
+  assert.equal(create.slot, 0)
+  assert.equal(create.taskId, 2127)
+  assert.equal(create.posMin, 14011)
+  assert.equal(create.posMax, 14011)
+  assert.equal(create.nTokens, 18008)
+  assert.equal(create.sizeMiB, 71.522)
+  assert.equal(create.seq, 4)
+  assert.equal(create.max, 8)
+  const invalid = events.find((e) => e.op === 'erase-invalid')
+  assert.equal(invalid.slot, 0)
+  assert.equal(invalid.taskId, 2876)
+  assert.equal(invalid.posMin, 3488)
+  assert.equal(invalid.nSwa, 0)
+  assert.equal(invalid.posNext, 0)
+
+  const states = records.filter((r) => r.kind === 'ctx-state')
+  assert.equal(states.length, 7)
+  assert.deepEqual(states[0].positions, [14011])
+  assert.deepEqual(states[0].detail, [{ pos: 14011, nTokens: 18008, sizeMiB: 71.522 }])
+  assert.deepEqual(states[states.length - 1].positions, [14011])
+  assert.deepEqual(parser.state().positions, [14011])
+})
+
+test('ctx-log: a task check flushes one ctx-check with against, erased, fullReprocess and positions', () => {
+  const records = []
+  const parser = createCtxLogParser({ onRecord: (rec) => records.push(rec) })
+  parser.feedLine('[2026-12-14T14:58:22.852Z] srv load_model: context checkpoints enabled, max = 8, min spacing = 8192')
+  parser.feedLine('[2026-12-14T15:42:21.662Z] I slot operator(): id 0 | task 2127 | new prompt, n_ctx_slot = 262144, n_keep = 0, task.n_tokens = 19291')
+  parser.feedLine('[2026-12-14T15:42:21.662Z] I slot operator(): id 0 | task 2127 | cached n_tokens = 18006, memory_seq_rm [14010, end)')
+  parser.feedLine('[2026-12-14T15:42:21.963Z] I slot create_check: id 0 | task 2127 | created context checkpoint 1 of 8 (pos_min = 3488, pos_max = 3488, n_tokens = 3489, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:42:21.964Z] I slot create_check: id 0 | task 2127 | created context checkpoint 2 of 8 (pos_min = 14011, pos_max = 14011, n_tokens = 18008, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:42:21.965Z] I slot create_check: id 0 | task 2127 | created context checkpoint 3 of 8 (pos_min = 14290, pos_max = 14290, n_tokens = 19287, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:56:55.530Z] I slot operator(): id 0 | task 2876 | new prompt, n_ctx_slot = 262144, n_keep = 0, task.n_tokens = 192')
+  parser.feedLine('[2026-12-14T15:56:55.531Z] I slot operator(): id 0 | task 2876 | cached n_tokens = 0, memory_seq_rm [0, end)')
+  parser.feedLine('[2026-12-14T15:56:55.530Z] I srv operator(): checking checkpoint with [14290, 14290] against 9...')
+  parser.feedLine('[2026-12-14T15:56:55.530Z] I srv operator(): checking checkpoint with [14011, 14011] against 9...')
+  parser.feedLine('[2026-12-14T15:56:55.530Z] I srv operator(): checking checkpoint with [3488, 3488] against 9...')
+  parser.feedLine('[2026-12-14T15:56:55.530Z] I slot operator(): id 0 | task 2876 | forcing full prompt re-processing due to lack of cache data (likely due to SWA)')
+  parser.feedLine('[2026-12-14T15:56:55.531Z] I slot operator(): id 0 | task 2876 | erased invalidated context checkpoint (pos_min = 3488, pos_max = 3488, n_tokens = 3489, n_swa = 0, pos_next = 0, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:56:55.531Z] I slot operator(): id 0 | task 2876 | erased invalidated context checkpoint (pos_min = 14011, pos_max = 14011, n_tokens = 18008, n_swa = 0, pos_next = 0, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:56:55.531Z] I slot operator(): id 0 | task 2876 | erased invalidated context checkpoint (pos_min = 14290, pos_max = 14290, n_tokens = 19287, n_swa = 0, pos_next = 0, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:57:45.908Z] I slot release: id 0 | task 2876 | stop processing: n_tokens = 188, truncated = 0')
+  parser.flush()
+
+  const checks = records.filter((r) => r.kind === 'ctx-check')
+  // The first task's pending check is flushed by the next task's new-prompt.
+  assert.equal(checks.length, 2)
+  assert.equal(checks[0].taskId, 2127)
+  const check = checks.find((r) => r.taskId === 2876)
+  assert.equal(check.ts, '2026-12-14T15:57:45.908Z')
+  assert.equal(check.slot, 0)
+  assert.equal(check.promptTokens, 192)
+  assert.equal(check.cachedTokensAtStart, 0)
+  assert.equal(check.against, 9)
+  assert.equal(check.againstAmbiguous, undefined)
+  assert.equal(check.fullReprocess, true)
+  assert.deepEqual(check.positionsBefore, [3488, 14011, 14290])
+  assert.deepEqual(check.checked, [[14290, 14290], [14011, 14011], [3488, 3488]])
+  assert.deepEqual(check.erased, [3488, 14011, 14290])
+  assert.deepEqual(check.positionsAfter, [])
+  parser.flush()
+  assert.equal(records.filter((r) => r.kind === 'ctx-check').length, 2, 'second flush must not duplicate')
+})
+
+test('ctx-log: conflicting against values keep the first and set againstAmbiguous', () => {
+  const records = []
+  const parser = createCtxLogParser({ onRecord: (rec) => records.push(rec) })
+  parser.feedLine('[2026-12-14T15:00:00.000Z] I slot operator(): id 0 | task 7 | new prompt, n_ctx_slot = 262144, n_keep = 0, task.n_tokens = 100')
+  parser.feedLine('[2026-12-14T15:00:00.001Z] I srv operator(): checking checkpoint with [10, 10] against 9...')
+  parser.feedLine('[2026-12-14T15:00:00.002Z] I srv operator(): checking checkpoint with [20, 20] against 8...')
+  parser.feedLine('[2026-12-14T15:00:01.000Z] I slot release: id 0 | task 7 | stop processing: n_tokens = 100, truncated = 0')
+  const check = records.find((r) => r.kind === 'ctx-check')
+  assert.equal(check.against, 9)
+  assert.equal(check.againstAmbiguous, true)
+})
+
+test('ctx-log: chunked push buffers partial lines, gating skips ordinary lines, cacheTable rides next state', () => {
+  const records = []
+  const parser = createCtxLogParser({ onRecord: (rec) => records.push(rec) })
+  parser.feedLine('[2026-12-14T15:00:00.000Z] 1.00.0 I sched_reserve: reserve took 21.28 ms')
+  parser.feedLine('[2026-12-14T15:00:00.001Z] 1.00.1 I slot print_timing: id 0 | task 1 | prompt processing, n_tokens = 1')
+  assert.equal(records.length, 0)
+
+  parser.push('[2026-12-14T15:42:21.963Z] I slot create_check: id 0 | task 2127 | created context checkpoint 4 of 8 (pos_min = 14011')
+  parser.push(', pos_max = 14011, n_tokens = 18008, size = 71.522 MiB)\n')
+  assert.equal(records.filter((r) => r.kind === 'ctx-event').length, 1)
+  assert.equal(records.filter((r) => r.kind === 'ctx-event')[0].posMin, 14011)
+
+  parser.feedLine('[2026-12-14T15:56:55.529Z] I srv update: - prompt 000001EDE7025760: 21907 tokens, checkpoints: 3, 600.611 MiB')
+  parser.feedLine('[2026-12-14T15:56:55.529Z] I srv update: - prompt 000001EDE7025761: 100 tokens, checkpoints: 1, 10.000 MiB')
+  parser.feedLine('[2026-12-14T15:56:55.530Z] I slot create_check: id 0 | task 2876 | created context checkpoint 1 of 8 (pos_min = 14290, pos_max = 14290, n_tokens = 19287, size = 71.522 MiB)')
+  parser.feedLine('[2026-12-14T15:56:55.531Z] I slot create_check: id 0 | task 2876 | created context checkpoint 2 of 8 (pos_min = 3488, pos_max = 3488, n_tokens = 3489, size = 71.522 MiB)')
+  const states = records.filter((r) => r.kind === 'ctx-state')
+  assert.equal(states.length, 3)
+  assert.deepEqual(states[0].cacheTable, [])
+  assert.equal(states[1].cacheTable.length, 2)
+  assert.equal(states[1].cacheTable[0].promptId, '000001EDE7025760')
+  assert.equal(states[1].cacheTable[0].tokens, 21907)
+  assert.equal(states[1].cacheTable[0].checkpoints, 3)
+  assert.equal(states[1].cacheTable[0].sizeMiB, 600.611)
+  assert.deepEqual(states[2].cacheTable, [])
+
+  parser.push('[2026-12-14T16:00:00.000Z] I slot create_check: id 0 | task 3000 | created context checkpoint 1 of 8 (pos_min = 500, pos_max = 500, n_tokens = 501, size = 71.522 MiB)')
+  parser.flush()
+  assert.ok(records.some((r) => r.kind === 'ctx-event' && r.posMin === 500), 'dangling line is processed on flush')
+})
+
+test('report-cli: ctx 提取可合并 server log 分片；requests.jsonl 已有 ctx 记录时优先且不重复', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ctx-log-'))
+  try {
+    const base = path.join(dir, 'llama-server-20261214-225802.log')
+    fs.writeFileSync(base, [
+      '[2026-12-14T14:58:22.852Z] I srv load_model: context checkpoints enabled, max = 8, min spacing = 8192',
+      '[2026-12-14T15:56:55.530Z] I slot operator(): id 0 | task 2876 | new prompt, n_ctx_slot = 262144, n_keep = 0, task.n_tokens = 192',
+      '[2026-12-14T15:56:55.531Z] I slot operator(): id 0 | task 2876 | cached n_tokens = 0, memory_seq_rm [0, end)',
+    ].join('\n') + '\n')
+    fs.writeFileSync(base + '.part2', [
+      '[2026-12-14T15:56:55.532Z] I slot create_check: id 0 | task 2876 | created context checkpoint 1 of 8 (pos_min = 129, pos_max = 129, n_tokens = 130, size = 71.522 MiB)',
+      '[2026-12-14T15:56:55.533Z] I srv operator(): checking checkpoint with [129, 129] against 9...',
+      '[2026-12-14T15:57:45.908Z] I slot release: id 0 | task 2876 | stop processing: n_tokens = 188, truncated = 0',
+    ].join('\n') + '\n')
+
+    const fromLog = ctxRecordsFromServerLog(base)
+    assert.ok(fromLog.some((r) => r.kind === 'ctx-config' && r.max === 8))
+    const check = fromLog.find((r) => r.kind === 'ctx-check')
+    assert.equal(check.against, 9)
+    assert.deepEqual(check.positionsBefore, [129])
+
+    const request = { kind: 'request', requestId: 'r1', startedAt: '2026-12-14T15:56:55.530Z' }
+    const embedded = [{ kind: 'ctx-config', ts: '2026-12-14T14:58:22.852Z', max: 4, minSpacing: 1024 }]
+    const fromJsonl = selectCtxRecords([request, ...embedded], base)
+    assert.equal(fromJsonl.source, 'requests-jsonl')
+    assert.deepEqual(fromJsonl.records, embedded)
+    const fromServer = selectCtxRecords([request], base)
+    assert.equal(fromServer.source, 'server-log')
+    assert.ok(fromServer.records.length > 0)
+    const none = selectCtxRecords([request], null)
+    assert.deepEqual(none, { records: [], source: null })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('run 日志：ctx 记录实时写入 jsonl，close 时 flush 悬挂 ctx-check，报告含 ctx 区块', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-run-ctx-'))
+  try {
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.CFG = { logging: normalizeLogging({ dir }, ''), port: 55555, llamaDir: '', serverExe: 'llama-server.exe' }
+    svc.status = 'stopped'
+    svc.slot = 'a'
+    svc.mode = 'text'
+    svc.preset = 'long'
+    svc.run = null
+    svc.requestSeq = 0
+    svc._openLogs()
+    svc._onServerChunk(Buffer.from('context checkpoints enabled, max = 8, min spacing = 8192\n'), 'stdout')
+    svc._onServerChunk(Buffer.from('I slot operator(): id 0 | task 2876 | new prompt, n_ctx_slot = 262144, n_keep = 0, task.n_tokens = 192\n'), 'stdout')
+    svc._onServerChunk(Buffer.from('I slot operator(): id 0 | task 2876 | cached n_tokens = 0, memory_seq_rm [0, end)\n'), 'stdout')
+    svc._onServerChunk(Buffer.from('I slot create_check: id 0 | task 2876 | created context checkpoint 1 of 8 (pos_min = 129, pos_max = 129, n_tokens = 130, size = 71.522 MiB)\n'), 'stdout')
+    svc._onServerChunk(Buffer.from('I srv operator(): checking checkpoint with [129, 129] against 9...\n'), 'stdout')
+    const t0 = Date.now()
+    svc._writeRequest({
+      ts: new Date(t0).toISOString(), kind: 'request', source: 'proxy', requestId: 'r-ctx',
+      purpose: 'compaction', session: 's1', status: 'normal',
+      startedAt: new Date(t0).toISOString(), endedAt: new Date(t0 + 50).toISOString(),
+      promptTokens: 500, cachedTokens: 0, newPromptTokens: 500, prefillMs: 10,
+      completionTokens: 1, decodeMs: 5, totalMs: 100,
+    })
+    const runId = svc.run.runId
+    svc._closeLogs()
+
+    const jsonl = fs.readFileSync(path.join(dir, 'requests-' + runId + '.jsonl'), 'utf8')
+      .trim().split('\n').map((line) => JSON.parse(line))
+    const kinds = jsonl.map((r) => r.kind)
+    assert.ok(kinds.includes('ctx-config'))
+    assert.ok(kinds.includes('ctx-event'))
+    assert.ok(kinds.includes('ctx-state'))
+    assert.ok(kinds.includes('ctx-check'))
+    const check = jsonl.find((r) => r.kind === 'ctx-check')
+    assert.equal(check.taskId, 2876)
+    assert.deepEqual(check.positionsBefore, [129])
+    assert.equal(check.against, 9)
+    assert.equal(check.promptTokens, 192)
+    assert.equal(check.fullReprocess, false)
+    const human = fs.readFileSync(path.join(dir, 'requests-' + runId + '.txt'), 'utf8')
+    assert.ok(!human.includes('ctx-'), 'ctx records stay out of the human-readable file')
+
+    const report = svc.generateReport()
+    const html = fs.readFileSync(report.path, 'utf8')
+    assert.ok(html.includes('9. ctx 检查点与压缩距离'))
+    assert.ok(html.includes('压缩离最近 ctx 平均距离'))
+    assert.ok(html.includes('63 tok'))
+    assert.ok(html.includes('token 不一致'))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildReportHtml: compaction joins nearest ctx-check and renders gap; no ctx -> section omitted', () => {
+  const records = [{
+    kind: 'request', requestId: 'r-comp', purpose: 'compaction', session: 's1',
+    startedAt: '2026-12-14T15:56:55.530Z', endedAt: '2026-12-14T15:57:45.908Z',
+    promptTokens: 38185, cachedTokens: 0, newPromptTokens: 38185,
+    prefillMs: 1000, completionTokens: 100, decodeMs: 2000, status: 'normal',
+  }]
+  const ctxRecords = [
+    { kind: 'ctx-config', ts: '2026-12-14T14:58:22.852Z', max: 8, minSpacing: 8192 },
+    { kind: 'ctx-event', ts: '2026-12-14T15:42:21.963Z', op: 'create', slot: 0, taskId: 2127,
+      posMin: 14290, posMax: 14290, nTokens: 19287, sizeMiB: 71.522, seq: 3, max: 8 },
+    { kind: 'ctx-state', ts: '2026-12-14T15:42:21.964Z', positions: [3488, 14011, 14290],
+      detail: [{ pos: 14290, nTokens: 19287, sizeMiB: 71.522 }], taskId: 2127, cacheTable: [] },
+    { kind: 'ctx-check', ts: '2026-12-14T15:57:45.908Z', taskId: 2876, slot: 0,
+      promptTokens: 38185, cachedTokensAtStart: 0, against: 9,
+      positionsBefore: [3488, 14011, 14290], checked: [[14290, 14290]],
+      erased: [3488, 14011, 14290], fullReprocess: true, positionsAfter: [] },
+  ]
+  const html = buildReportHtml(records, {
+    ctxRecords, ctxSource: 'server-log', generatedAt: '2026-12-14T16:00:00.000Z',
+  })
+  assert.ok(html.includes('9. ctx 检查点与压缩距离'))
+  assert.ok(html.includes('压缩离最近 ctx 平均距离'))
+  assert.ok(html.includes('23,895'))
+  assert.ok(html.includes('由 llama-server 日志补解析'))
+  assert.ok(html.includes('ctx-event 全清单（1 条）'))
+  assert.ok(html.includes('ctx-state 变动史（1 条）'))
+
+  const noCtx = buildReportHtml(records, { generatedAt: '2026-12-14T16:00:00.000Z' })
+  assert.ok(!noCtx.includes('9. ctx 检查点与压缩距离'))
+  assert.ok(!noCtx.includes('压缩离最近 ctx 平均距离'))
+})
+
+test('buildReportHtml: no checkpoint before the prompt renders a missing gap as —, never 0', () => {
+  const end = '2026-12-14T15:57:45.908Z'
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'r-comp', purpose: 'compaction', session: 's1',
+    startedAt: '2026-12-14T15:56:55.530Z', endedAt: end,
+    promptTokens: 500, cachedTokens: 0, newPromptTokens: 500,
+    prefillMs: 1000, completionTokens: 100, decodeMs: 2000, status: 'normal',
+  }], {
+    ctxRecords: [{
+      kind: 'ctx-check', ts: end, taskId: 1, slot: 0, promptTokens: 500,
+      cachedTokensAtStart: 0, against: 9, positionsBefore: [1000],
+      checked: [[1000, 1000]], erased: [], fullReprocess: false, positionsAfter: [1000],
+    }],
+    generatedAt: end,
+  })
+  const card = /<div class="k">压缩离最近 ctx 平均距离<\/div><div class="v">([^<]*)<\/div>/.exec(html)
+  assert.equal(card[1], '—')
+  assert.ok(html.includes('<td class="num">—</td><td class="num">—</td><td class="num">9</td>'))
+})
+
+test('buildReportHtml: prefers the ctx-check whose promptTokens matches the compaction request', () => {
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'r-comp', purpose: 'compaction', session: 's1',
+    startedAt: '2026-12-14T17:49:36.145Z', endedAt: '2026-12-14T17:53:08.159Z',
+    promptTokens: 88754, cachedTokens: 0, newPromptTokens: 88754,
+    prefillMs: 1000, completionTokens: 100, decodeMs: 2000, status: 'normal',
+  }], {
+    ctxRecords: [
+      // A previous task's check, closer to the request start but wrong.
+      { kind: 'ctx-check', ts: '2026-12-14T17:49:36.097Z', taskId: 24387, slot: 0,
+        promptTokens: 130545, cachedTokensAtStart: 0, against: null,
+        positionsBefore: null, checked: [], erased: [], fullReprocess: false, positionsAfter: [] },
+      // The compaction task's own check (same prompt token count).
+      { kind: 'ctx-check', ts: '2026-12-14T17:53:08.158Z', taskId: 24619, slot: 0,
+        promptTokens: 88754, cachedTokensAtStart: 0, against: 9,
+        positionsBefore: [88604], checked: [[88604, 88604]], erased: [88604],
+        fullReprocess: true, positionsAfter: [88749] },
+    ],
+    generatedAt: '2026-12-14T17:54:00.000Z',
+  })
+  const card = /<div class="k">压缩离最近 ctx 平均距离<\/div><div class="v">([^<]*)<\/div>/.exec(html)
+  assert.equal(card[1], '150 tok')
+  assert.ok(html.includes('<td class="num">88,604</td><td class="num">150</td><td class="num">9</td>'))
+  assert.ok(!html.includes('token 不一致'))
 })
 
 test('mergeConfig: 载荷只覆盖提供的字段，未知顶层键与对象子字段保留', () => {
@@ -1561,3 +1960,137 @@ test('投机解码卡片：没有 draft 数据时显示 — 并说明原因', ()
   assert.equal(card[1], '—')
 })
 
+// ---------------------------------------------------------------------------
+// 单会话报告：会话选择辅助函数、generateReport、CLI 解析
+// ---------------------------------------------------------------------------
+
+test('resolveSingleSessionReport: 默认取最近活跃会话，忽略未标记请求，保留 ctx 记录', () => {
+  const records = [
+    { kind: 'request', requestId: 'old-1', session: 'old', startedAt: '2026-12-11T00:00:00.000Z', endedAt: '2026-12-11T00:01:00.000Z' },
+    { kind: 'request', requestId: 'old-2', session: 'old', startedAt: '2026-12-11T00:02:00.000Z', endedAt: '2026-12-11T00:03:00.000Z' },
+    { kind: 'request', requestId: 'new-1', session: 'new', startedAt: '2026-12-12T00:00:00.000Z', endedAt: '2026-12-12T00:01:00.000Z' },
+    { kind: 'request', requestId: 'untagged', startedAt: '2026-12-13T00:00:00.000Z' },
+    { kind: 'ctx-config', ts: '2026-12-13T00:00:00.000Z', max: 8 },
+  ]
+  const chosen = resolveSingleSessionReport(records)
+  assert.equal(chosen.sessionId, 'new')
+  assert.deepEqual(chosen.records.map((r) => r.requestId || r.kind), ['ctx-config', 'new-1'])
+
+  const explicit = resolveSingleSessionReport(records, 'old')
+  assert.equal(explicit.sessionId, 'old')
+  assert.equal(explicit.records.filter((r) => r.kind === 'request').length, 2)
+  assert.equal(explicit.records.filter((r) => r.kind === 'ctx-config').length, 1, 'ctx 记录不分会话，始终保留')
+
+  assert.throws(() => resolveSingleSessionReport(records, 'nope'), /不在请求日志中/)
+  try {
+    resolveSingleSessionReport(records, 'nope')
+    assert.fail('未知会话必须报错')
+  } catch (e) {
+    assert.ok(e.message.includes('old'), '报错要列出可用会话 old')
+    assert.ok(e.message.includes('new'), '报错要列出可用会话 new')
+  }
+
+  assert.throws(
+    () => resolveSingleSessionReport([{ kind: 'request', requestId: 'x', startedAt: '2026-12-13T00:00:00.000Z' }]),
+    /没有带会话标记/,
+  )
+  assert.throws(() => resolveSingleSessionReport([]), /没有带会话标记/)
+})
+
+test('listSessions: 按最近活跃排序并给出请求数与时间窗', () => {
+  const records = [
+    { kind: 'request', requestId: 'a1', session: 'old', startedAt: '2026-12-11T00:00:00.000Z', endedAt: '2026-12-11T00:01:00.000Z' },
+    { kind: 'request', requestId: 'b1', session: 'new', startedAt: '2026-12-12T00:00:00.000Z', endedAt: '2026-12-12T00:05:00.000Z' },
+    { kind: 'request', requestId: 'b2', session: 'new', startedAt: '2026-12-12T00:06:00.000Z' },
+    { kind: 'request', requestId: 'u1', startedAt: '2026-12-13T00:00:00.000Z' },
+  ]
+  const sessions = listSessions(records)
+  assert.deepEqual(sessions.map((s) => s.session), ['new', 'old'])
+  assert.equal(sessions[0].count, 2)
+  assert.equal(sessions[0].firstAt, Date.parse('2026-12-12T00:00:00.000Z'))
+  assert.equal(sessions[0].lastAt, Date.parse('2026-12-12T00:06:00.000Z'))
+  assert.equal(sessions[1].count, 1)
+})
+
+test('sessionIdSuffix: 文件名安全且非空', () => {
+  assert.equal(sessionIdSuffix('abc-123_XYZ'), 'abc-123_XYZ')
+  assert.equal(sessionIdSuffix('a/b:c d'), 'a-b-c-d')
+  assert.ok(sessionIdSuffix('').length > 0)
+  assert.ok(sessionIdSuffix(null).length > 0)
+  assert.ok(sessionIdSuffix('x'.repeat(30)).length <= 12)
+})
+
+test('generateReport: 卡片报告固定取最近会话，只含该会话数据', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-report-session-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'requests-20261211-100000.jsonl'), [
+      JSON.stringify({ kind: 'request', requestId: 'old-sess-req', purpose: 'normal', session: 'session-old',
+        startedAt: '2026-12-11T02:00:00.000Z', endedAt: '2026-12-11T02:00:05.000Z',
+        promptTokens: 100, cachedTokens: 0, newPromptTokens: 100, prefillMs: 10, status: 'normal' }),
+    ].join('\n') + '\n', 'utf8')
+    fs.writeFileSync(path.join(dir, 'requests-20261212-100000.jsonl'), [
+      JSON.stringify({ kind: 'request', requestId: 'new-sess-req', purpose: 'normal', session: 'session-new',
+        startedAt: '2026-12-12T02:00:00.000Z', endedAt: '2026-12-12T02:00:05.000Z',
+        promptTokens: 200, cachedTokens: 0, newPromptTokens: 200, prefillMs: 20, status: 'normal' }),
+    ].join('\n') + '\n', 'utf8')
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.CFG = { logging: normalizeLogging({ dir }, ''), port: 55555, llamaDir: '', serverExe: 'llama-server.exe' }
+    const report = svc.generateReport()
+    assert.equal(report.sessionId, 'session-new')
+    assert.equal(report.requests, 1)
+    assert.ok(report.path.includes('-s' + sessionIdSuffix('session-new')))
+    const html = fs.readFileSync(report.path, 'utf8')
+    assert.ok(html.includes('new-sess-req'))
+    assert.ok(!html.includes('old-sess-req'))
+    assert.ok(html.includes('会话 session-new'))
+    assert.ok(html.includes('单会话报告'))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('generateReport: 日志无会话标记时明确报错，不产出报告', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-report-nosession-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'requests-20261211-100000.jsonl'),
+      JSON.stringify({ kind: 'request', requestId: 'legacy-req', purpose: 'normal',
+        startedAt: '2026-12-11T02:00:00.000Z', promptTokens: 100, cachedTokens: 0, prefillMs: 10 }) + '\n', 'utf8')
+    const svc = Object.create(LocalLlmService.prototype)
+    svc.CFG = { logging: normalizeLogging({ dir }, ''), port: 55555, llamaDir: '', serverExe: 'llama-server.exe' }
+    assert.throws(() => svc.generateReport(), /没有带会话标记/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildReportHtml: 单会话报告无会话筛选下拉，页眉标识会话与时间范围', () => {
+  const at = '2026-12-11T00:00:00.000Z'
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'r1', purpose: 'normal', session: 's1',
+    startedAt: at, endedAt: '2026-12-11T00:00:05.000Z',
+    promptTokens: 1000, cachedTokens: 0, newPromptTokens: 1000, prefillMs: 500, status: 'normal',
+  }], { session: 's1', generatedAt: '2026-12-11T01:00:00.000Z' })
+  assert.ok(!html.includes('id="fSession"'))
+  assert.ok(!html.includes('会话数'))
+  assert.ok(html.includes('会话 s1'))
+  assert.ok(html.includes('单会话报告'))
+  assert.ok(html.includes('请求时间'))
+  // 无 meta.session 时不显示会话行（内部渲染接口保持兼容）
+  const plain = buildReportHtml([{
+    kind: 'request', requestId: 'r1', purpose: 'normal', session: 's1',
+    startedAt: at, endedAt: '2026-12-11T00:00:05.000Z',
+    promptTokens: 1000, cachedTokens: 0, newPromptTokens: 1000, prefillMs: 500, status: 'normal',
+  }], { generatedAt: '2026-12-11T01:00:00.000Z' })
+  assert.ok(!plain.includes('单会话报告'))
+})
+
+test('report-cli: parseArgs 支持多文件 --requests、--session-id 与 --list-sessions', () => {
+  const a = parseArgs(['--requests', 'a.jsonl', 'b.jsonl', '--session-id', 's9', '--list-sessions'])
+  assert.deepEqual(a.requestsFiles, ['a.jsonl', 'b.jsonl'])
+  assert.equal(a.sessionId, 's9')
+  assert.equal(a.listSessions, true)
+  const b = parseArgs(['-r', 'c.jsonl', '--out', 'x.html'])
+  assert.deepEqual(b.requestsFiles, ['c.jsonl'])
+  assert.equal(b.out, 'x.html')
+  assert.equal(b.sessionId, undefined)
+})
