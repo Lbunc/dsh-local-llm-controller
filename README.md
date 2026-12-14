@@ -80,7 +80,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 - API 密钥只有 `local-llm.config.json` 的 `apiKey` 一个来源：添加到模型列表时写入 DSH 凭据服务的同一个引用（`apiKeyEnv: DSH_LOCAL_LLM_API_KEY`），provider 不再自带 `headers.authorization`，Authorization 头由 DSH 生成。
 - 启动超时默认 90 秒，可在 `local-llm.config.json` 用 `startupTimeoutMs` 调整；超时后若服务端仍在持续输出，会最多自动延长两次，不会无条件杀进程。
 - 同一槽位更换模型文件后，Provider Key 随文件名变化：设置 → 模型 页的旧条目不会被自动覆写或删除，需手动删除后重新写入。
-- 旧版 llama-server 的图片解码器不支持 WebP。本插件已将 DSH 的图片请求预算提升至 16 MiB / 4096²，常规 PNG/JPEG 截图与大图可原样直达；WebP 源文件请先转换为 PNG/JPEG 再发送。
+- 旧版 llama-server 的图片解码器（STB）不支持 WebP，而 DSH 0.3 起会先把上传图片规范化，带 Alpha 通道的源图会被重编码成 WebP 后再发给 provider，导致原样转发时 llama-server 返回 `400 Failed to load image or audio file`。插件的遥测代理会在最后一跳把这类不可解码的图片（WebP/AVIF 等）自动转码为 PNG（保留透明）或 JPEG 后再转发，聊天里直接贴图即可；同时在 provider 上把 DSH 的图片请求预算提升到 16 MiB / 4096²，常规 PNG/JPEG 截图与大图原样直达。
 - 视觉投影器文件须在文件名中包含 mmproj 方可被自动识别，默认卸载到GPU，需要卸载到CPU添加 -mmdev none 。
 - 如需固定 Provider Key（更换模型文件后无需重选模型），可在 设置 → 模型 页为对应模型改名；模型页的修改不回写插件配置。
 
