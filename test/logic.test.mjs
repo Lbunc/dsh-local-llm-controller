@@ -332,14 +332,26 @@ test('compaction-math: c/4 预留下 32k/131k 阈值恰为 70%', () => {
   assert.equal(long.thresholdTokens, Math.floor(131072 * 0.7))
 })
 
-test('compaction-math: 预留输出过大时阈值自动下调而不是归零', () => {
-  // c/2 预留（旧模型条目）：min(0.7W, 0.5W − margin) 仍可触发
+test('compaction-math: 压力项预留按窗口 10% 封顶，阈值逼近比例值', () => {
+  // c/2 预留（旧模型条目，0.5W）：封顶后仅 0.1W 参与推导，不再被压到 W − reserved − margin
   const squeezed = resolveSpec({ windowSize: 131072, reserved: 65536 })
-  assert.equal(squeezed.thresholdTokens, 131072 - 65536 - 6553)
+  assert.equal(squeezed.pressureReserved, 13107)
+  assert.equal(squeezed.thresholdTokens, Math.floor(131072 * 0.7))
   assert.ok(squeezed.thresholdTokens > 0)
-  assert.ok(squeezed.thresholdTokens < squeezed.proportional)
-  // 极端：reserved + margin 吃满窗口 → 无法触发（上层转为一次性配置警告）
-  const dead = resolveSpec({ windowSize: 32768, reserved: 31130 })
+  // 引擎实际配置（0.9 + 插件注册的 c/4 预留）：256k 阈值不再被钉死在 71.9%
+  const big = resolveSpec({ windowSize: 262144, reserved: 65536, thresholdRatio: 0.9 })
+  assert.equal(big.pressureReserved, 26214)
+  assert.equal(big.thresholdTokens, 262144 - 26214 - 8192) // 227738 ≈ 86.9%
+  assert.ok(big.thresholdTokens < big.proportional) // 压力项仍绑定，略低于比例值
+  // 131k@0.9：阈值 85%（此前被钉在 70%）
+  const long = resolveSpec({ windowSize: 131072, reserved: 32768, thresholdRatio: 0.9 })
+  assert.equal(long.thresholdTokens, 131072 - 13107 - 6553) // 111412
+  // 低于封顶的预留按全量参与推导：32k@0.9 reserved=0 → 摘要项绑定
+  const small = resolveSpec({ windowSize: 32768, reserved: 0, thresholdRatio: 0.9 })
+  assert.equal(small.pressureReserved, 0)
+  assert.equal(small.thresholdTokens, 32768 - summaryCapTokens(32768) - marginTokens(32768))
+  // 极端小窗：摘要上限 + 边距吃满窗口 → 无法触发（上层转为一次性配置警告）
+  const dead = resolveSpec({ windowSize: 2048, reserved: 0 })
   assert.equal(dead.thresholdTokens, 0)
 })
 
