@@ -501,7 +501,7 @@ test('compactionMode: 三档的裁剪时机与默认 retainRatio', () => {
   assert.deepEqual(resolveCompactionPlan('legacy'), { mode: 'legacy', pruneBefore: true, pruneAfter: false, fullTailRequest: false, retainRatio: 0.16 })
   assert.deepEqual(resolveCompactionPlan('merge'), { mode: 'merge', pruneBefore: false, pruneAfter: true, fullTailRequest: false, retainRatio: 0.16 }, 'merge 的 retain 不放大（越大释放越少、首次全量越贵）')
   assert.deepEqual(resolveCompactionPlan('merge-full-tail-request'), { mode: 'merge-full-tail-request', pruneBefore: false, pruneAfter: true, fullTailRequest: true, retainRatio: 0.16 }, 'full-tail 同 merge 的裁剪时机，但摘要回放全量')
-  assert.equal(resolveCompactionPlan().mode, 'legacy', '缺省必须保持 legacy，升级后行为不变')
+  assert.equal(resolveCompactionPlan().mode, 'merge-full-tail-request', '缺省档为 merge-full-tail-request')
   assert.throws(() => resolveCompactionPlan('bogus'), /未知 compactionMode/)
   assert.throws(() => resolveCompactionPlan('no-prune'), /未知 compactionMode/, 'no-prune 已下线')
 })
@@ -2000,6 +2000,33 @@ test('主请求 0 命中：压缩后首次 prefill 归因为「压缩后首次pr
   assert.ok(html.includes('压缩后首次prefill'))
   assert.ok(html.includes('压缩后首次 prefill（预期）'))
   assert.ok(!html.includes('data-reason="unknown"'))
+})
+
+test('主请求 0 命中：压缩后首个主请求优先于 prune 归因（压缩提交产生的 compaction/prune 事件）', () => {
+  const atMs = (s) => Date.parse('2026-12-11T00:00:00Z') + s * 1000
+  const at = (s) => new Date(atMs(s)).toISOString()
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'n1', purpose: 'normal', session: 's1',
+    startedAt: at(0), endedAt: at(30), promptTokens: 90000, cachedTokens: 88000, newPromptTokens: 2000,
+    prefillMs: 3000, completionTokens: 500, decodeMs: 8000, status: 'normal',
+  }, {
+    kind: 'request', requestId: 'c1', purpose: 'compaction', session: 's1',
+    startedAt: at(40), endedAt: at(100), promptTokens: 92000, cachedTokens: 80000, newPromptTokens: 12000,
+    prefillMs: 20000, completionTokens: 1500, decodeMs: 30000, status: 'normal',
+  }, {
+    // n2 距压缩结束仅 4s，且压缩提交产生了同刻 prune 事件——旧顺序会标「prune 重算」
+    kind: 'request', requestId: 'n2', purpose: 'normal', session: 's1',
+    startedAt: at(104), endedAt: at(160), promptTokens: 52000, cachedTokens: 0, newPromptTokens: 52000,
+    prefillMs: 40000, completionTokens: 800, decodeMs: 12000, status: 'normal',
+  }], {
+    generatedAt: at(200),
+    events: [
+      { type: 'compaction/end', time: atMs(100), data: { compactionId: 'c1' } },
+      { type: 'compaction/prune', time: atMs(100), data: { shadowedSeqs: [543], shadowedTokenCount: 1532 } },
+    ],
+  })
+  assert.ok(html.includes('data-reason="post-compaction-prefill"'))
+  assert.ok(!html.includes('data-reason="prune"'))
 })
 
 test('投机解码卡片：按 draft token 加权，并注明覆盖条数与总 draft 数', () => {

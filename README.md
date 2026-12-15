@@ -250,7 +250,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 
 | 配置键                                                 | 说明           |
 | :-------------------------------------------------- | :----------- |
-| compactionMode                                      | 压缩与裁剪的顺序模式：`legacy`（默认，先裁剪再压缩）/ `merge`（摘要取自裁剪前 surface，提交后再裁剪保留尾部）/ `merge-full-tail-request`（同 merge，但摘要请求回放全部对话含尾巴，以命中 KV 缓存） |
+| compactionMode                                      | 压缩与裁剪的顺序模式：`legacy`（历史行为，先裁剪再压缩）/ `merge`（摘要取自裁剪前 surface，提交后再裁剪保留尾部）/ `merge-full-tail-request`（默认，同 merge，但摘要请求回放全部对话含尾巴，以命中 KV 缓存） |
 | thresholdRatio / retainRatio / summaryReserveTokens | 阈值与预留相关参数。`thresholdRatio` 默认 0.9（有效阈值还受压力项与摘要项约束，插件注册的模型约 85%~87%）；`summaryReserveTokens` 默认 10240（摘要输出上限封顶，随 0.25W 自适应，小窗自动降为 0.25W）；`retainRatio` 默认 0.16（须 < thresholdRatio），**越小越省时间、越丢细节**，建议 0.10~0.16 |
 | summarizationProvider / summarizationModel          | 成对配置的云端摘要目标  |
 | compactionRetries / maxOverflowRetries              | 压缩与溢出恢复的重试次数 |

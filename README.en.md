@@ -279,7 +279,7 @@ Optional engine-row configuration:
 
 | Key | Notes |
 | :- | :- |
-| compactionMode | Compaction/pruning ordering: `legacy` (default, prune then compact) / `merge` (summary built from the pre-prune surface, retained tail pruned after the commit) / `merge-full-tail-request` (same as merge, but the summary request replays the full conversation including the tail to hit the KV cache) |
+| compactionMode | Compaction/pruning ordering: `legacy` (historical, prune then compact) / `merge` (summary built from the pre-prune surface, retained tail pruned after the commit) / `merge-full-tail-request` (default — same as merge, but the summary request replays the full conversation including the tail to hit the KV cache) |
 | thresholdRatio / retainRatio / summaryReserveTokens | Threshold and reservation parameters. `thresholdRatio` defaults to 0.9 (the effective threshold is further bound by the pressure and summary terms — ~85%~87% for plugin-registered models); `summaryReserveTokens` defaults to 10240 (summary output cap, scales with 0.25W so small windows auto-drop to 0.25W); `retainRatio` defaults to 0.16 and must stay below thresholdRatio — **smaller is faster but drops more detail**, 0.10~0.16 recommended |
 | summarizationProvider / summarizationModel | Cloud summarization target, configured as a pair |
 | compactionRetries / maxOverflowRetries | Retry counts for compaction and overflow recovery |
