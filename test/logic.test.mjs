@@ -1972,6 +1972,36 @@ test('主请求 0 命中：服务端已找到相似缓存时归因为“候选�
   assert.ok(html.includes('0.969'))
 })
 
+test('主请求 0 命中：压缩后首次 prefill 归因为「压缩后首次prefill」而非待查', () => {
+  const atMs = (s) => Date.parse('2026-12-11T00:00:00Z') + s * 1000
+  const at = (s) => new Date(atMs(s)).toISOString()
+  const html = buildReportHtml([{
+    kind: 'request', requestId: 'n1', purpose: 'normal', session: 's1',
+    startedAt: at(0), endedAt: at(30), promptTokens: 90000, cachedTokens: 88000, newPromptTokens: 2000,
+    prefillMs: 3000, completionTokens: 500, decodeMs: 8000, status: 'normal',
+  }, {
+    kind: 'request', requestId: 'c1', purpose: 'compaction', session: 's1',
+    startedAt: at(40), endedAt: at(100), promptTokens: 92000, cachedTokens: 80000, newPromptTokens: 12000,
+    prefillMs: 20000, completionTokens: 1500, decodeMs: 30000, status: 'normal',
+  }, {
+    // 压缩结束 204s 后才发起的主请求：超出 180s 事件窗口，旧逻辑会标「待查」
+    kind: 'request', requestId: 'n2', purpose: 'normal', session: 's1',
+    startedAt: at(304), endedAt: at(360), promptTokens: 52000, cachedTokens: 0, newPromptTokens: 52000,
+    prefillMs: 40000, completionTokens: 800, decodeMs: 12000, status: 'normal',
+  }, {
+    kind: 'request', requestId: 'n3', purpose: 'normal', session: 's1',
+    startedAt: at(400), endedAt: at(430), promptTokens: 54000, cachedTokens: 52000, newPromptTokens: 2000,
+    prefillMs: 2500, completionTokens: 600, decodeMs: 9000, status: 'normal',
+  }], {
+    generatedAt: at(500),
+    events: [{ type: 'compaction/end', time: atMs(100), data: { compactionId: 'c1' } }],
+  })
+  assert.ok(html.includes('data-reason="post-compaction-prefill"'))
+  assert.ok(html.includes('压缩后首次prefill'))
+  assert.ok(html.includes('压缩后首次 prefill（预期）'))
+  assert.ok(!html.includes('data-reason="unknown"'))
+})
+
 test('投机解码卡片：按 draft token 加权，并注明覆盖条数与总 draft 数', () => {
   const at = (s) => new Date(Date.parse('2026-12-11T00:00:00Z') + s * 1000).toISOString()
   const rec = (id, start, prompt, draftN, draftAccepted, extra = {}) => ({
