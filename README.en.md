@@ -85,7 +85,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
    | maxTokens | One quarter of that -c value (reduced from one half in v2.1.2: an oversized reservation crushes the compaction threshold — see "Local compaction engine") |
    | input | Input modalities of the slot's current mode: `text` for a text slot, `text` + `image` for a vision slot (updated after switching slot/mode and starting) |
 
-   > **Reasoning-effort mapping**: the written model entry carries four `reasoningEfforts` tiers; the default tier is `high`, which passes `xhigh` to the model. Full mapping: `off → none`, `low → low`, `medium → high`, `high → xhigh`. These values target Qwen-family chat templates (Qwen4 accepts only `xhigh/high/low/off`). Other templates may accept different values — edit the entry's actual passed value on the DSH Models page; the plugin does not overwrite manual edits there.
+   > **Reasoning-effort mapping**: the written model entry carries four `reasoningEfforts` tiers; the default tier is `high`, which passes `xhigh` to the model. Full mapping: `off → none`, `low → low`, `medium → high`, `high → xhigh`. These values target Qwen-family chat templates (Qwen4 accepts only `xhigh/high/low/off`). Other templates may accept different values — edit the entry's actual passed value on the DSH Models page; the ready-time auto-sync only updates contextWindow/maxTokens/input and leaves such manual edits alone, but another「Add to model list」click rewrites the entries wholesale from the plugin config and resets them.
 
 4. **Launch parameters**: eight groups (slot × text/vision × fast/long); the group being edited is shown in the editor title. Each row is a flag/value pair with add and remove controls; basics are prefilled and recommended sets are in "Recommended launch parameters". The following are managed by the plugin — never add them manually:
 
@@ -107,10 +107,10 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
 ### Notes
 
 - Startup times out after 90 s by default; set `startupTimeoutMs` in `local-llm.config.json` to change it. If the server is still writing output at the deadline, the wait is extended up to twice instead of killing it unconditionally.
-- After switching the model file in the same slot, the Provider Key changes with the file name: the old entry on the Settings → Models page is never overwritten or removed automatically. Delete it manually, then write the new one.
+- After switching the model file in the same slot, the model entry ID changes with the selected file's name: click「Add to model list」again — the plugin rewrites the whole dsh-local provider, so the old entry on Settings → Models is replaced automatically and no manual deletion is needed; sessions still pointing at the old entry must pick the model again.
 - The image decoder (STB) of old llama-server builds does not support WebP, while DSH ≥ 0.3 normalizes uploads first and re-encodes alpha-bearing sources to WebP before they reach the provider — forwarded as-is, llama-server answers `400 Failed to load image or audio file`. The plugin's telemetry proxy re-encodes such undecodable payloads (WebP/AVIF, …) to PNG (alpha kept) or JPEG on the last hop, so pasting an image into chat just works. It also raises DSH's image-request budget to 16 MiB / 4096², so regular PNG/JPEG screenshots and large images pass through untouched.
 - The vision projector file must contain mmproj in its file name to be auto-detected.
-- To pin a Provider Key (so switching model files does not break existing model selections), rename the model on the Settings → Models page; models-page edits do not write back into the plugin config.
+- Renaming a model on Settings → Models changes only its display name, not the model entry ID (derived from the selected file's name); models-page edits do not write back into the plugin config, and the next「Add to model list」click rewrites the entries wholesale from the plugin config, overwriting manual edits.
 
 ### Uninstall
 
