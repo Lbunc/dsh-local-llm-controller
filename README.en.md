@@ -222,7 +222,7 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 | Small-window behavior | Formula goes negative at 32768 (auto-compaction silently disabled); at 131072 the threshold drops to 37.5%, firing far too early | Threshold 22937 at 32768 and 91750 at 131072 — both about 70% |
 | Re-triggering | Summary plus retained tail can exceed the threshold again next turn | The capped-tail construction keeps the post-compaction usage well below the threshold, eliminating the feedback loop |
 | Summarization call | Fixed 65,536-token budget | Three-tier fallback (below), output budget derived from remaining space |
-| Tool-result pruning | Optional | Decided by `compactionMode`: `legacy` prunes before compaction, `merge` prunes after the summary is committed, `no-prune` never prunes |
+| Tool-result pruning | Optional | Decided by `compactionMode`: `legacy` prunes before compaction, `merge`/`merge-full-tail-request` prune after the summary is committed |
 | Intended window | Million-token cloud models | 32k~256k local windows |
 
 ### Core mechanisms
@@ -232,7 +232,8 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 | Proportional threshold | threshold = min(0.7W, W − reserved − margin), margin = clamp(0.05W, 1024, 8192) |
 | Capped tail | tail ≤ min(0.16 × (W − reserved), threshold − summaryUpper − margin) |
 | Summary fallback | Local summarization on the routed model (reuses the KV prefix cache, auto-retry — 2 attempts total by default) → configured cloud summarization target (optional) → truncation-style checkpoint fallback (deterministic, model-free, the session never stalls) |
-| Pre-pruning | `legacy` prunes old tool results before compaction (skipping LLM summarization when that alone drops usage below the threshold); `merge` prunes the retained tail after the summary is committed; `no-prune` never prunes |
+| Pre-pruning | `legacy` prunes old tool results before compaction (skipping LLM summarization when that alone drops usage below the threshold); `merge`/`merge-full-tail-request` prune the retained tail after the summary is committed |
+| Summary replay span | `legacy`/`merge` replay only the shadowed region (no retained tail); `merge-full-tail-request` replays the full conversation (including the tail) so the replayed prefix matches the whole context and hits the KV cache |
 | Overflow recovery | Automatic recovery on request-window overflow; the manual compaction path stays compatible |
 | Runtime logs | All lines carry the [local-compaction] prefix, covering pressure checks, compaction commits, summary fallback, and overflow recovery |
 
@@ -271,13 +272,13 @@ Presets can be declared in a user-level patch file (registered into the profile 
   "config": { "compactionMode": "merge" } }
 ```
 
-> Restart DSH after switching modes. Verify by triggering an automatic compaction: the log shows `模式=merge，不裁剪` (`legacy` prints `先修剪工具结果` instead), and `merge` additionally logs `merge: 摘要已提交，随后裁剪保留尾部`.
+> Restart DSH after switching modes. Verify by triggering an automatic compaction: the log shows `模式=<mode>` (`legacy` prints `先修剪工具结果`, the other two print `不裁剪`), and `merge`/`merge-full-tail-request` additionally log `<mode>: 摘要已提交，随后裁剪保留尾部` after the commit.
 
 Optional engine-row configuration:
 
 | Key | Notes |
 | :- | :- |
-| compactionMode | Compaction/pruning ordering: `legacy` (default, prune then compact) / `no-prune` (compact without pruning) / `merge` (summary built from the pre-prune surface, retained tail pruned after the commit) |
+| compactionMode | Compaction/pruning ordering: `legacy` (default, prune then compact) / `merge` (summary built from the pre-prune surface, retained tail pruned after the commit) / `merge-full-tail-request` (same as merge, but the summary request replays the full conversation including the tail to hit the KV cache) |
 | thresholdRatio / retainRatio / summaryReserveTokens | Threshold and reservation parameters. `retainRatio` defaults to 0.16 in all modes and must stay below thresholdRatio; **smaller is faster but drops more detail** — 0.10~0.16 recommended |
 | summarizationProvider / summarizationModel | Cloud summarization target, configured as a pair |
 | compactionRetries / maxOverflowRetries | Retry counts for compaction and overflow recovery |

@@ -193,7 +193,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 | 小窗口表现  | 32768 窗口公式为负，自动压缩静默停用；131072 窗口阈值降至 37.5%，频繁提前压缩 | 32768 窗口阈值 22937、131072 窗口阈值 91750，均约 70% |
 | 二次触发   | 摘要与保留尾部之和可能高于阈值，下一轮再次压缩                          | 尾部封顶构造保证压缩后占用远低于阈值，从构造上消除正反馈              |
 | 摘要调用   | 固定 65536 token 预算                                | 三级降级（见下），输出预算按剩余空间动态推导                    |
-| 工具结果修剪 | 可选 | 由 `compactionMode` 决定：`legacy` 压缩前修剪、`merge` 摘要提交后修剪、`no-prune` 不修剪 |
+| 工具结果修剪 | 可选 | 由 `compactionMode` 决定：`legacy` 压缩前修剪、`merge`/`merge-full-tail-request` 摘要提交后修剪 |
 | 适用场景   | 百万级云端窗口                                          | 32k\~256k 本地窗口                            |
 
 ### 核心机制
@@ -203,7 +203,8 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 | 比例阈值 | threshold = min(0.7W, W − reserved − margin)，margin = clamp(0.05W, 1024, 8192) |
 | 尾部封顶 | tail ≤ min(0.16 × (W − reserved), threshold − summaryUpper − margin)           |
 | 摘要降级 | 本地路由模型摘要（复用 KV 前缀缓存，自动重试，默认共 2 次尝试）→ 云端摘要目标（可选）→ 截断式检查点兜底（确定性构造，不依赖模型，会话不卡死）   |
-| 前置修剪 | `legacy` 在压缩前修剪旧工具结果（修剪后达标则跳过 LLM 摘要）；`merge` 在摘要提交后裁剪保留尾部；`no-prune` 全程不裁剪 |
+| 前置修剪 | `legacy` 在压缩前修剪旧工具结果（修剪后达标则跳过 LLM 摘要）；`merge`/`merge-full-tail-request` 在摘要提交后裁剪保留尾部 |
+| 摘要回放范围 | `legacy`/`merge` 只回放阴影区（不含保留尾巴）；`merge-full-tail-request` 回放全部对话（含尾巴），对齐完整上下文以命中 KV 缓存 |
 | 溢出恢复 | 请求窗口溢出时自动恢复，手动压缩路径兼容                                                           |
 | 运行日志 | 全程携带 \[local-compaction] 前缀，覆盖压力检查、压缩提交、摘要降级、溢出恢复                              |
 
@@ -242,13 +243,13 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
   "config": { "compactionMode": "merge" } }
 ```
 
-> 三档切换后需重启 DSH；验证方式：自动压缩触发时日志出现 `模式=merge，不裁剪`（`legacy` 则显示 `先修剪工具结果`），`merge` 提交后另有 `merge: 摘要已提交，随后裁剪保留尾部`。
+> 三档切换后需重启 DSH；验证方式：自动压缩触发时日志出现 `模式=<mode>`（`legacy` 显示 `先修剪工具结果`，另两档显示 `不裁剪`），`merge`/`merge-full-tail-request` 提交后另有 `<mode>: 摘要已提交，随后裁剪保留尾部`。
 
 引擎子行的可选配置：
 
 | 配置键                                                 | 说明           |
 | :-------------------------------------------------- | :----------- |
-| compactionMode                                      | 压缩与裁剪的顺序模式：`legacy`（默认，先裁剪再压缩）/ `no-prune`（不裁剪，直接压缩）/ `merge`（摘要取自裁剪前 surface，提交后再裁剪保留尾部） |
+| compactionMode                                      | 压缩与裁剪的顺序模式：`legacy`（默认，先裁剪再压缩）/ `merge`（摘要取自裁剪前 surface，提交后再裁剪保留尾部）/ `merge-full-tail-request`（同 merge，但摘要请求回放全部对话含尾巴，以命中 KV 缓存） |
 | thresholdRatio / retainRatio / summaryReserveTokens | 阈值与预留相关参数。`retainRatio` 三档默认 0.16，可配置（须 < thresholdRatio）；**越小越省时间、越丢细节**，建议 0.10~0.16 |
 | summarizationProvider / summarizationModel          | 成对配置的云端摘要目标  |
 | compactionRetries / maxOverflowRetries              | 压缩与溢出恢复的重试次数 |

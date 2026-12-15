@@ -424,7 +424,7 @@ test('selectCompactableRange: 单条真实消息的区间仍合法（守卫不�
   assert.deepEqual(range, { start: 1, end: 1 })
 })
 
-// --- 压缩模式选择器：legacy / no-prune / merge ---
+// --- 压缩模式选择器：legacy / merge / merge-full-tail-request ---
 
 /** 带 requestHeader 的会话桩：够 buildSummarizationInput 与裁剪器改写用。 */
 function summarySession(events, nodes) {
@@ -456,11 +456,12 @@ const toolSessionEvents = () => [
 ]
 
 test('compactionMode: 三档的裁剪时机与默认 retainRatio', () => {
-  assert.deepEqual(resolveCompactionPlan('legacy'), { mode: 'legacy', pruneBefore: true, pruneAfter: false, retainRatio: 0.16 })
-  assert.deepEqual(resolveCompactionPlan('no-prune'), { mode: 'no-prune', pruneBefore: false, pruneAfter: false, retainRatio: 0.16 })
-  assert.deepEqual(resolveCompactionPlan('merge'), { mode: 'merge', pruneBefore: false, pruneAfter: true, retainRatio: 0.16 }, 'merge 的 retain 不放大（越大释放越少、首次全量越贵）')
+  assert.deepEqual(resolveCompactionPlan('legacy'), { mode: 'legacy', pruneBefore: true, pruneAfter: false, fullTailRequest: false, retainRatio: 0.16 })
+  assert.deepEqual(resolveCompactionPlan('merge'), { mode: 'merge', pruneBefore: false, pruneAfter: true, fullTailRequest: false, retainRatio: 0.16 }, 'merge 的 retain 不放大（越大释放越少、首次全量越贵）')
+  assert.deepEqual(resolveCompactionPlan('merge-full-tail-request'), { mode: 'merge-full-tail-request', pruneBefore: false, pruneAfter: true, fullTailRequest: true, retainRatio: 0.16 }, 'full-tail 同 merge 的裁剪时机，但摘要回放全量')
   assert.equal(resolveCompactionPlan().mode, 'legacy', '缺省必须保持 legacy，升级后行为不变')
   assert.throws(() => resolveCompactionPlan('bogus'), /未知 compactionMode/)
+  assert.throws(() => resolveCompactionPlan('no-prune'), /未知 compactionMode/, 'no-prune 已下线')
 })
 
 test('merge: 摘要输入取自裁剪前的 surface（裁剪只在摘要提交后发生）', () => {
@@ -486,7 +487,7 @@ test('merge: 摘要输入取自裁剪前的 surface（裁剪只在摘要提交�
   assert.ok(sentText.includes('RAW_TOOL_OUTPUT'), '摘要请求载荷快照不受后续裁剪影响')
 })
 
-test('legacy / no-prune: 裁剪时机不同，且 legacy 行为保持不变', () => {
+test('legacy / merge-full-tail-request: 裁剪时机不同，且 legacy 行为保持不变', () => {
   const legacySession = summarySession(toolSessionEvents())
   const legacyPruner = fakePruner('PRUNED_MARKER')
   assert.equal(pruneBeforeCompaction('legacy', legacyPruner, legacySession), true)
@@ -494,13 +495,16 @@ test('legacy / no-prune: 裁剪时机不同，且 legacy 行为保持不变', ()
   // legacy 的摘要输入是裁剪后的内容（历史行为）
   assert.ok(JSON.stringify(buildSummarizationInput(legacySession, [1, 2])).includes('PRUNED_MARKER'))
 
-  const noPruneSession = summarySession(toolSessionEvents())
-  const noPrunePruner = fakePruner('PRUNED_MARKER')
-  assert.equal(pruneBeforeCompaction('no-prune', noPrunePruner, noPruneSession), false)
-  assert.equal(noPrunePruner.calls, 0)
-  assert.ok(JSON.stringify(buildSummarizationInput(noPruneSession, [1, 2])).includes('RAW_TOOL_OUTPUT'))
+  const fullTailSession = summarySession(toolSessionEvents())
+  const fullTailPruner = fakePruner('PRUNED_MARKER')
+  assert.equal(pruneBeforeCompaction('merge-full-tail-request', fullTailPruner, fullTailSession), false)
+  assert.equal(fullTailPruner.calls, 0)
+  // full-tail 回放全部节点（含尾巴），且仍为原始内容
+  const fullTailInput = JSON.stringify(buildSummarizationInput(fullTailSession, [1, 2]))
+  assert.ok(fullTailInput.includes('RAW_TOOL_OUTPUT'), 'full-tail 摘要输入含原始工具结果')
+  assert.ok(fullTailInput.includes('tail detail'), 'full-tail 摘要输入含保留尾巴')
 
-  // 没有修剪器时三档都不应报错
+  // 没有修剪器时不应报错
   assert.equal(pruneBeforeCompaction('legacy', undefined, legacySession), false)
 })
 
