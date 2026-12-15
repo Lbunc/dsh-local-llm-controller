@@ -45,13 +45,14 @@ import {
   selectCtxRecords,
   parseArgs,
 } from '../lib/report-cli.mjs'
-import { marginTokens, resolveSpec, summaryCallBudget } from '../lib/compaction-math.js'
+import { marginTokens, resolveSpec, summaryCallBudget, summaryCapTokens } from '../lib/compaction-math.js'
 import {
   selectCompactableRange,
   resolveCompactionPlan,
   pruneBeforeCompaction,
   nextCooldownState,
   buildSummarizationInput,
+  cappedSummaryBudget,
 } from '../lib/compaction.js'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 
@@ -358,6 +359,35 @@ test('compaction-math: summaryCallBudget 按剩余空间推导，不足 1024 返
   assert.equal(summaryCallBudget(131072, 90000, 6553), 34519)
   assert.equal(summaryCallBudget(32768, 30106, 1638), 1024) // 边界：恰为下限
   assert.equal(summaryCallBudget(32768, 30107, 1638), null) // 1023 < 1024
+})
+
+test('compaction-math: summaryCapTokens 随窗口自适应并以 reserve 封顶', () => {
+  assert.equal(summaryCapTokens(32768), 8192)        // 0.25W 绑定（32k→8k）
+  assert.equal(summaryCapTokens(131072), 10240)      // reserve 封顶（131k→10k）
+  assert.equal(summaryCapTokens(262144), 10240)
+  assert.equal(summaryCapTokens(262144, 6000), 6000) // reserve 更小时由 reserve 绑定
+  assert.ok(summaryCapTokens(2048) >= 1024)          // 下限保护
+})
+
+test('compaction-math: 阈值加入摘要安全项，小窗被摘要上限压低', () => {
+  // 256k @0.9：比例值绑定 → 90%
+  const big = resolveSpec({ windowSize: 262144, reserved: 8192, thresholdRatio: 0.9 })
+  assert.equal(big.thresholdTokens, Math.floor(262144 * 0.9))
+  // 32k @0.9：摘要项绑定，压到 ~70% 而非 90%
+  const small = resolveSpec({ windowSize: 32768, reserved: 0, thresholdRatio: 0.9 })
+  assert.equal(small.thresholdTokens, 32768 - summaryCapTokens(32768) - marginTokens(32768)) // 22938
+  assert.ok(small.thresholdTokens < Math.floor(32768 * 0.9))
+  // summaryUpper 与摘要上限取同一值
+  assert.equal(small.summaryUpper, summaryCapTokens(32768))
+})
+
+test('compaction: cappedSummaryBudget 取动态预算与自适应上限的较小者', () => {
+  // 大窗：动态预算大，被 10k 上限绑定
+  assert.equal(cappedSummaryBudget(131072, 90000, 10240), 10240)
+  // 小窗：动态预算小（< cap），由动态预算绑定
+  assert.equal(cappedSummaryBudget(32768, 30000, 10240), summaryCallBudget(32768, 30000, marginTokens(32768)))
+  // 剩余空间不足 → null（降级）
+  assert.equal(cappedSummaryBudget(32768, 31000, 10240), null)
 })
 
 // --- 区间选取：纯检查点守卫与非单调 seq 回归（静夜思会话 [130,130] / [148,144]） ---

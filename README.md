@@ -189,8 +189,8 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 
 | 维度     | DSH 默认（dsh-compaction-basic）                     | 本引擎                                       |
 | :----- | :----------------------------------------------- | :---------------------------------------- |
-| 触发阈值   | min(0.8W, W − maxTokens − 65536)，预留量为固定常数        | min(0.7W, W − reserved − margin)，随窗口比例缩放  |
-| 小窗口表现  | 32768 窗口公式为负，自动压缩静默停用；131072 窗口阈值降至 37.5%，频繁提前压缩 | 32768 窗口阈值 22937、131072 窗口阈值 91750，均约 70% |
+| 触发阈值   | min(0.8W, W − maxTokens − 65536)，预留量为固定常数        | min(0.9W, W − reserved − margin, W − 摘要上限 − margin)，随窗口比例缩放 |
+| 小窗口表现  | 32768 窗口公式为负，自动压缩静默停用；131072 窗口阈值降至 37.5%，频繁提前压缩 | 32768 窗口阈值约 70%（被摘要上限保护）、262144 窗口阈值 90%，摘要输出随窗口自适应封顶（8k~10k） |
 | 二次触发   | 摘要与保留尾部之和可能高于阈值，下一轮再次压缩                          | 尾部封顶构造保证压缩后占用远低于阈值，从构造上消除正反馈              |
 | 摘要调用   | 固定 65536 token 预算                                | 三级降级（见下），输出预算按剩余空间动态推导                    |
 | 工具结果修剪 | 可选 | 由 `compactionMode` 决定：`legacy` 压缩前修剪、`merge`/`merge-full-tail-request` 摘要提交后修剪 |
@@ -200,8 +200,9 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 
 | 机制   | 说明                                                                             |
 | :--- | :----------------------------------------------------------------------------- |
-| 比例阈值 | threshold = min(0.7W, W − reserved − margin)，margin = clamp(0.05W, 1024, 8192) |
-| 尾部封顶 | tail ≤ min(0.16 × (W − reserved), threshold − summaryUpper − margin)           |
+| 比例阈值 | threshold = min(0.9W, W − reserved − margin, W − 摘要上限 − margin)，margin = clamp(0.05W, 1024, 8192) |
+| 摘要上限 | summaryCap = min(summaryReserveTokens(默认 10240), 0.25W)，随窗口自适应；摘要输出 maxTokens = min(summaryCap, 剩余空间)，不足则降级 |
+| 尾部封顶 | tail ≤ min(0.16 × (W − reserved), threshold − summaryUpper − margin)，summaryUpper 取摘要上限           |
 | 摘要降级 | 本地路由模型摘要（复用 KV 前缀缓存，自动重试，默认共 2 次尝试）→ 云端摘要目标（可选）→ 截断式检查点兜底（确定性构造，不依赖模型，会话不卡死）   |
 | 前置修剪 | `legacy` 在压缩前修剪旧工具结果（修剪后达标则跳过 LLM 摘要）；`merge`/`merge-full-tail-request` 在摘要提交后裁剪保留尾部 |
 | 摘要回放范围 | `legacy`/`merge` 只回放阴影区（不含保留尾巴）；`merge-full-tail-request` 回放全部对话（含尾巴），对齐完整上下文以命中 KV 缓存 |
@@ -250,7 +251,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 | 配置键                                                 | 说明           |
 | :-------------------------------------------------- | :----------- |
 | compactionMode                                      | 压缩与裁剪的顺序模式：`legacy`（默认，先裁剪再压缩）/ `merge`（摘要取自裁剪前 surface，提交后再裁剪保留尾部）/ `merge-full-tail-request`（同 merge，但摘要请求回放全部对话含尾巴，以命中 KV 缓存） |
-| thresholdRatio / retainRatio / summaryReserveTokens | 阈值与预留相关参数。`retainRatio` 三档默认 0.16，可配置（须 < thresholdRatio）；**越小越省时间、越丢细节**，建议 0.10~0.16 |
+| thresholdRatio / retainRatio / summaryReserveTokens | 阈值与预留相关参数。`thresholdRatio` 默认 0.9；`summaryReserveTokens` 默认 10240（摘要输出上限封顶，随 0.25W 自适应，小窗自动降为 0.25W）；`retainRatio` 默认 0.16（须 < thresholdRatio），**越小越省时间、越丢细节**，建议 0.10~0.16 |
 | summarizationProvider / summarizationModel          | 成对配置的云端摘要目标  |
 | compactionRetries / maxOverflowRetries              | 压缩与溢出恢复的重试次数 |
 | auto                                                | 自动压缩开关       |
