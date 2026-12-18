@@ -373,18 +373,20 @@ test('compaction-math: summaryCallBudget 按剩余空间推导，不足 1024 返
   assert.equal(summaryCallBudget(32768, 30107, 1638), null) // 1023 < 1024
 })
 
-test('compaction-math: summaryCapTokens 随窗口自适应并以 reserve 封顶', () => {
-  assert.equal(summaryCapTokens(32768), 8192)        // 0.25W 绑定（32k→8k）
-  assert.equal(summaryCapTokens(131072), 10240)      // reserve 封顶（131k→10k）
-  assert.equal(summaryCapTokens(262144), 10240)
-  assert.equal(summaryCapTokens(262144, 6000), 6000) // reserve 更小时由 reserve 绑定
-  assert.ok(summaryCapTokens(2048) >= 1024)          // 下限保护
+test('compaction-math: summaryCapTokens 取窗口 10% 地板与现状线的大者', () => {
+  assert.equal(summaryCapTokens(32768), 8192)         // 小窗：0.1W 线低于现状线，取现状线（32k→8k）
+  assert.equal(summaryCapTokens(102400), 10240)       // 交叉点：0.1W 线与 reserve 封顶线相等
+  assert.equal(summaryCapTokens(131072), 13107)       // 大窗：地板接管（131k→13107）
+  assert.equal(summaryCapTokens(262144), 26214)       // 地板接管（256k→26214）
+  assert.equal(summaryCapTokens(262144, 6000), 26214) // reserve 小于地板：地板接管，压不到地板之下
+  assert.equal(summaryCapTokens(1048576), 104857)     // 摘要预算随窗口放大（1M→104857）
+  assert.ok(summaryCapTokens(2048) >= 1024)           // 下限保护
 })
 
 test('compaction-math: 阈值加入摘要安全项，小窗被摘要上限压低', () => {
-  // 256k @0.9：比例值绑定 → 90%
+  // 256k @0.9：摘要线（0.1W 封顶）现绑定于比例值之下 → 227738（≈ 86.9%）
   const big = resolveSpec({ windowSize: 262144, reserved: 8192, thresholdRatio: 0.9 })
-  assert.equal(big.thresholdTokens, Math.floor(262144 * 0.9))
+  assert.equal(big.thresholdTokens, 227738) // 262144 − 26214（0.1W 摘要上限）− 8192（margin）
   // 32k @0.9：摘要项绑定，压到 ~70% 而非 90%
   const small = resolveSpec({ windowSize: 32768, reserved: 0, thresholdRatio: 0.9 })
   assert.equal(small.thresholdTokens, 32768 - summaryCapTokens(32768) - marginTokens(32768)) // 22938
@@ -394,10 +396,12 @@ test('compaction-math: 阈值加入摘要安全项，小窗被摘要上限压低
 })
 
 test('compaction: cappedSummaryBudget 取动态预算与自适应上限的较小者', () => {
-  // 大窗：动态预算大，被 10k 上限绑定
-  assert.equal(cappedSummaryBudget(131072, 90000, 10240), 10240)
+  // 大窗：动态预算大，被窗口 10% 地板绑定（131k→13107）
+  assert.equal(cappedSummaryBudget(131072, 90000, 10240), 13107)
   // 小窗：动态预算小（< cap），由动态预算绑定
   assert.equal(cappedSummaryBudget(32768, 30000, 10240), summaryCallBudget(32768, 30000, marginTokens(32768)))
+  // 上限抬开后动态余量绑定（回归）：min(26214, 262144 − 233331 − 8192) = 20621
+  assert.equal(cappedSummaryBudget(262144, 233331, 10240), 20621)
   // 剩余空间不足 → null（降级）
   assert.equal(cappedSummaryBudget(32768, 31000, 10240), null)
 })
