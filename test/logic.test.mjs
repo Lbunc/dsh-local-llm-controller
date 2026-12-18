@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -2200,4 +2201,70 @@ test('report-cli: parseArgs 支持多文件 --requests、--session-id 与 --list
   assert.deepEqual(b.requestsFiles, ['c.jsonl'])
   assert.equal(b.out, 'x.html')
   assert.equal(b.sessionId, undefined)
+})
+
+test('proxy: 客户端中止立即切断上游连接（llama-server 随断开停生成），记 cancel + 即时 aborted perf', async () => {
+  // 全自包含：假 llama-server（随机端口的 SSE 慢速流）+ 进程内遥测代理。
+  // 不触碰真实 llama-server / DSH；日志写入全部 stub，不落真实文件。
+  let upstreamClosedAt = null
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    let sent = 0
+    const timer = setInterval(() => {
+      sent += 1
+      res.write('data: {"choices":[{"delta":{"content":"tok"}}]}\n\n')
+      if (sent >= 20) { clearInterval(timer); res.write('data: [DONE]\n\n'); res.end() }
+    }, 300) // 全程约 6s：远长于下面断言的中止窗口
+    res.on('close', () => {
+      clearInterval(timer)
+      if (!res.writableEnded) upstreamClosedAt = Date.now()
+    })
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = upstream.address().port
+
+  const svc = Object.create(LocalLlmService.prototype)
+  svc.CFG = {
+    port: upstreamPort,
+    apiKey: '',
+    slots: {},
+    logging: normalizeLogging({ enabled: true, proxy: true, proxyPort: 0, timeoutMs: 300000 }, ''),
+  }
+  svc.run = null
+  svc.requestSeq = 0
+  svc.apiKey = ''
+  const records = []
+  svc._writeRequest = (rec) => { records.push(rec) }
+  svc._writeServerPerf = (requestId, usage) => { records.push({ kind: 'server-perf', requestId, available: true }) }
+  const proxyPort = await svc._startProxy()
+  assert.ok(proxyPort, '代理已绑定端口')
+  let abortedAt = null
+  try {
+    const req = http.request(
+      { host: '127.0.0.1', port: proxyPort, method: 'POST', path: '/v1/chat/completions', headers: { 'content-type': 'application/json' } },
+      (res) => {
+        res.setEncoding('utf8')
+        res.once('data', () => { abortedAt = Date.now(); req.destroy() }) // 模拟 DSH「停止生成」
+      },
+    )
+    req.on('error', () => { /* 预期：自己销毁的请求 */ })
+    req.end(JSON.stringify({ model: 'm', stream: true, messages: [] }))
+    const deadline = Date.now() + 5000
+    while (upstreamClosedAt == null && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25))
+    assert.ok(upstreamClosedAt != null, '客户端中止后上游连接被切断')
+    assert.ok(abortedAt != null, '客户端中止前收到了首个数据块')
+    assert.ok(upstreamClosedAt - abortedAt < 1500,
+      '上游应在中止后 1.5s 内断开（旧的排空行为会陪跑整条流）')
+    const rec = records.find((r) => r.kind === 'request')
+    assert.ok(rec, 'request 记录已写入')
+    assert.equal(rec.status, 'cancel')
+    assert.equal(rec.error, 'client_cancelled')
+    const perf = records.find((r) => r.kind === 'server-perf')
+    assert.ok(perf, 'server-perf 记录即时写入（不再等流结束）')
+    assert.equal(perf.available, false)
+    assert.equal(perf.reason, 'client_cancelled')
+  } finally {
+    svc._stopProxy()
+    upstream.close()
+  }
 })
