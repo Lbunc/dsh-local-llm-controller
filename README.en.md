@@ -220,8 +220,8 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 
 | Aspect | DSH default (dsh-compaction-basic) | This engine |
 | :- | :- | :- |
-| Trigger threshold | min(0.8W, W − maxTokens − 65536) — a fixed-constant reservation | min(0.9W, W − min(reserved, 0.1W) − margin, W − summary-cap − margin) — proportional to the window |
-| Small-window behavior | Formula goes negative at 32768 (auto-compaction silently disabled); at 131072 the threshold drops to 37.5%, firing far too early | Threshold ~70% at 32768 (bound by the summary cap) and ~85%/87% at 131072/262144 (the pressure-term reservation is capped at 0.1W, no longer pinned by the full maxTokens); summary output scales with the window (8k~10k on small windows; ≥10% of the window on large ones — 26k at 256k) |
+| Trigger threshold | min(0.8W, W − maxTokens − 65536) — a fixed-constant reservation | min(0.7W, W − the maxTokens registered on the model entry − margin, W − summary-cap − margin) — proportional to the window |
+| Small-window behavior | Formula goes negative at 32768 (auto-compaction silently disabled); at 131072 the threshold drops to 37.5%, firing far too early | Threshold 70% at every window size (the plugin registers maxTokens as one quarter of -c, so subtracting it in full lands the threshold at 0.75W − margin; the default thresholdRatio 0.7 is only an extra cap); summary output scales with the window (8k~10k on small windows; ≥10% of the window on large ones — 26k at 256k) |
 | Re-triggering | Summary plus retained tail can exceed the threshold again next turn | The capped-tail construction keeps the post-compaction usage well below the threshold, eliminating the feedback loop |
 | Summarization call | Fixed 65,536-token budget | Three-tier fallback (below), output budget derived from remaining space |
 | Tool-result pruning | Optional | Decided by `compactionMode`: `legacy` prunes before compaction, `merge`/`merge-full-tail-request` prune after the summary is committed |
@@ -231,12 +231,12 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 
 | Mechanism | Notes |
 | :- | :- |
-| Proportional threshold | threshold = min(0.9W, W − min(reserved, 0.1W) − margin, W − summary-cap − margin), margin = clamp(0.05W, 1024, 8192); the pressure-term reservation is capped at 10% of the window (the plugin registers maxTokens as one quarter of -c — subtracting it in full would pin the threshold at ≈ 0.75W) |
-| Summary cap | summaryCap = max(floor(0.1×W), min(summaryReserveTokens (default 10240), 0.25W)): large windows are floored at 10% of the window (the same 0.1 as the pressure-term cap — at most one tenth of the window is left for output, so the summary line and the pressure line coincide at 0.9W − margin); small windows (<102400) keep the legacy line; summary maxTokens = min(summaryCap, remaining space), else fall back |
+| Proportional threshold | threshold = min(0.7W, W − the registered maxTokens − margin, W − summary-cap − margin), margin = clamp(0.05W, 1024, 8192); the output reservation is subtracted in full from the maxTokens actually registered on the model entry (the plugin registers one quarter of -c, so the threshold lands at 0.75W − margin = 70%). Below the threshold even one full-maxTokens step cannot overflow the window, and the threshold follows any maxTokens change; the ratio only acts as an extra cap and a one-off warning is logged when the pressure or summary term clamps it |
+| Summary cap | summaryCap = max(floor(0.1×W), min(summaryReserveTokens (default 10240), 0.25W)): large windows are floored at 10% of the window (the summary budget keeps growing with the window), small windows (<102400) keep the legacy line; summary maxTokens = min(summaryCap, remaining space), else fall back |
 | Capped tail | tail ≤ min(0.16 × (W − reserved), threshold − summaryUpper − margin), summaryUpper = summary cap |
 | Summary fallback | Local summarization on the routed model (reuses the KV prefix cache, auto-retry — 2 attempts total by default) → configured cloud summarization target (optional) → truncation-style checkpoint fallback (deterministic, model-free, the session never stalls) |
 | Pre-pruning | `legacy` prunes old tool results before compaction (skipping LLM summarization when that alone drops usage below the threshold); `merge`/`merge-full-tail-request` prune the retained tail after the summary is committed |
-| Summary replay span | `legacy`/`merge` replay only the shadowed region (no retained tail); `merge-full-tail-request` replays the full conversation (including the tail) so the replayed prefix matches the whole context and hits the KV cache |
+| Summary replay span | `legacy`/`merge` replay only the shadowed region (no retained tail); `merge-full-tail-request` replays the full conversation (including the tail) so the replayed prefix matches the whole context and hits the KV cache. When the replayed span leaves less than max(2048, half the summary cap) of output budget, the replay degrades to the shadowed region only (trading the KV hit for a summary that fits), and returns to full-tail once the budget recovers |
 | Overflow recovery | Automatic recovery on request-window overflow; the manual compaction path stays compatible |
 | Runtime logs | All lines carry the [local-compaction] prefix, covering pressure checks, compaction commits, summary fallback, and overflow recovery |
 
@@ -282,7 +282,7 @@ Optional engine-row configuration:
 | Key | Notes |
 | :- | :- |
 | compactionMode | Compaction/pruning ordering: `legacy` (historical, prune then compact) / `merge` (summary built from the pre-prune surface, retained tail pruned after the commit) / `merge-full-tail-request` (default — same as merge, but the summary request replays the full conversation including the tail to hit the KV cache) |
-| thresholdRatio / retainRatio / summaryReserveTokens | Threshold and reservation parameters. `thresholdRatio` defaults to 0.9 (the effective threshold is further bound by the pressure and summary terms — ~85%~87% for plugin-registered models); `summaryReserveTokens` defaults to 10240 (summary output cap, scales with 0.25W so small windows auto-drop to 0.25W; large windows are floored at 10% of the window — reserve can only raise the cap, never push it below the floor); `retainRatio` defaults to 0.16 and must stay below thresholdRatio — **smaller is faster but drops more detail**, 0.10~0.16 recommended |
+| thresholdRatio / retainRatio / summaryReserveTokens | Threshold and reservation parameters. `thresholdRatio` defaults to 0.7 and is only a cap: the threshold is further bound by the registered maxTokens and the summary cap — 70% for plugin-registered models; `summaryReserveTokens` defaults to 10240 (summary output cap, scales with 0.25W so small windows auto-drop to 0.25W; large windows are floored at 10% of the window — reserve can only raise the cap, never push it below the floor); `retainRatio` defaults to 0.16 and must stay below thresholdRatio — **smaller is faster but drops more detail**, 0.10~0.16 recommended |
 | summarizationProvider / summarizationModel | Cloud summarization target, configured as a pair |
 | compactionRetries / maxOverflowRetries | Retry counts for compaction and overflow recovery |
 | auto | Auto-compaction switch |
@@ -295,7 +295,7 @@ Optional engine-row configuration:
 | long | 131072 | Real session: three threshold crossings (93313 / 91924 / 93973) were each resolved by tool-result pruning alone (down to 69189 at the lowest), with no LLM summarization; at the next crossing (93290) compaction ran, producing a ~1817-token local summary and dropping the usage to 44479 tokens, stable afterwards |
 
 
-> Note: the measurements above predate the pressure-term cap fix (the 131072 threshold was then ~70%); after the fix it rises to 111412 (~85%), and those crossings would no longer trigger compaction.
+> Note: the measurements above predate the pressure-term cap fix (the 131072 threshold was then ~70%); with the cap removed and the registered maxTokens subtracted in full, the 131072 threshold is 91750 (~70%), the same order as those measurements.
 
 ## License
 

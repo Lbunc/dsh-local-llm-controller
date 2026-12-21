@@ -54,6 +54,10 @@ import {
   nextCooldownState,
   buildSummarizationInput,
   cappedSummaryBudget,
+  summaryReplayFloor,
+  shouldShrinkReplay,
+  pickReplayInput,
+  LocalCompactionEngine,
 } from '../lib/compaction.js'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 
@@ -333,27 +337,51 @@ test('compaction-math: c/4 预留下 32k/131k 阈值恰为 70%', () => {
   assert.equal(long.thresholdTokens, Math.floor(131072 * 0.7))
 })
 
-test('compaction-math: 压力项预留按窗口 10% 封顶，阈值逼近比例值', () => {
-  // c/2 预留（旧模型条目，0.5W）：封顶后仅 0.1W 参与推导，不再被压到 W − reserved − margin
+test('compaction-math: 压力项按模型条目注册的 maxTokens 全量扣除，不再只扣一成窗口', () => {
+  // c/2 预留（0.5W）：全量扣除后阈值退到 ≈ 45%，任何一步满输出都不越界
   const squeezed = resolveSpec({ windowSize: 131072, reserved: 65536 })
-  assert.equal(squeezed.pressureReserved, 13107)
-  assert.equal(squeezed.thresholdTokens, Math.floor(131072 * 0.7))
-  assert.ok(squeezed.thresholdTokens > 0)
-  // 引擎实际配置（0.9 + 插件注册的 c/4 预留）：256k 阈值不再被钉死在 71.9%
+  assert.equal(squeezed.thresholdTokens, 131072 - 65536 - marginTokens(131072)) // 58983
+  assert.ok(squeezed.thresholdTokens < Math.floor(131072 * 0.7))
+  // 比例只作为上限：c/8 预留时比例项绑定
+  const loose = resolveSpec({ windowSize: 131072, reserved: 16384 })
+  assert.equal(loose.thresholdTokens, Math.floor(131072 * 0.7)) // 91750
+  // 256k @0.9 + c/4 预留：压力线绑定在 188416（≈ 71.9%），不再被摘要线或比例线挤压成 86.9%
   const big = resolveSpec({ windowSize: 262144, reserved: 65536, thresholdRatio: 0.9 })
-  assert.equal(big.pressureReserved, 26214)
-  assert.equal(big.thresholdTokens, 262144 - 26214 - 8192) // 227738 ≈ 86.9%
-  assert.ok(big.thresholdTokens < big.proportional) // 压力项仍绑定，略低于比例值
-  // 131k@0.9：阈值 85%（此前被钉在 70%）
+  assert.equal(big.thresholdTokens, 262144 - 65536 - marginTokens(262144)) // 188416
+  assert.ok(big.thresholdTokens < big.proportional) // 被压力项钳制
+  // 131k @0.9 + c/4：阈值 91751（70%），此前封顶版给的是 111412（85%）
   const long = resolveSpec({ windowSize: 131072, reserved: 32768, thresholdRatio: 0.9 })
-  assert.equal(long.thresholdTokens, 131072 - 13107 - 6553) // 111412
-  // 低于封顶的预留按全量参与推导：32k@0.9 reserved=0 → 摘要项绑定
+  assert.equal(long.thresholdTokens, 131072 - 32768 - marginTokens(131072)) // 91751
+  // reserved=0：压力线不绑定，32k@0.9 由摘要项绑定
   const small = resolveSpec({ windowSize: 32768, reserved: 0, thresholdRatio: 0.9 })
-  assert.equal(small.pressureReserved, 0)
   assert.equal(small.thresholdTokens, 32768 - summaryCapTokens(32768) - marginTokens(32768))
   // 极端小窗：摘要上限 + 边距吃满窗口 → 无法触发（上层转为一次性配置警告）
   const dead = resolveSpec({ windowSize: 2048, reserved: 0 })
   assert.equal(dead.thresholdTokens, 0)
+})
+
+test('compaction-math: 默认触发比例为 0.7，maxTokens 改动后阈值自动跟随', () => {
+  assert.equal(resolveSpec({ windowSize: 32768 }).thresholdTokens, Math.floor(32768 * 0.7))
+  assert.equal(resolveSpec({ windowSize: 131072 }).thresholdTokens, Math.floor(131072 * 0.7))
+  // 同一窗口下阈值随注册的 maxTokens 单调不增（c/8 与 c/4 都落在比例线上，c/2 才把它压下去）
+  const windowSize = 131072
+  const byReserve = [16384, 32768, 65536].map((reserved) => resolveSpec({ windowSize, reserved }).thresholdTokens)
+  assert.equal(byReserve[0], Math.floor(windowSize * 0.7))
+  assert.equal(byReserve[1], Math.floor(windowSize * 0.7))
+  assert.ok(byReserve[0] >= byReserve[1] && byReserve[1] > byReserve[2])
+  // 任何一步满输出都不越界：阈值 + 预留 + 边距 ≤ 窗口
+  for (const reserved of [0, 8192, 16384, 32768, 65536]) {
+    for (const w of [32768, 131072, 262144]) {
+      const spec = resolveSpec({ windowSize: w, reserved })
+      if (spec.thresholdTokens <= 0) {
+        // 预留吃满窗口：压缩不可用（上层转为一次性配置警告），非越界
+        assert.ok(reserved + spec.margin >= w, `W=${w} reserved=${reserved}`)
+        continue
+      }
+      assert.ok(spec.thresholdTokens + reserved + spec.margin <= w, `W=${w} reserved=${reserved}`)
+      assert.ok(spec.thresholdTokens + spec.summaryUpper + spec.margin <= w, `W=${w} 摘要项`)
+    }
+  }
 })
 
 test('compaction-math: 尾巴封顶保证压缩后总占用低于阈值（根治二次触发）', () => {
@@ -405,6 +433,57 @@ test('compaction: cappedSummaryBudget 取动态预算与自适应上限的较小
   assert.equal(cappedSummaryBudget(262144, 233331, 10240), 20621)
   // 剩余空间不足 → null（降级）
   assert.equal(cappedSummaryBudget(32768, 31000, 10240), null)
+})
+
+test('compaction: 摘要回放降级门槛为 max(2048, 摘要上限的一半)', () => {
+  assert.equal(summaryReplayFloor(32768), 4096)    // 上限 8192 → 一半
+  assert.equal(summaryReplayFloor(131072), 6553)   // 上限 13107 → 一半
+  assert.equal(summaryReplayFloor(262144), 13107)  // 上限 26214 → 一半
+  assert.equal(summaryReplayFloor(32768, 0), 2048) // 上限落到 3276 → 一半 1638 < 2048 保底
+  // 预算恰好等于门槛时不降级（常态保 full-tail 的 KV 命中）
+  assert.equal(shouldShrinkReplay(32768, 32768 - 1638 - 4096), false)
+  assert.equal(shouldShrinkReplay(32768, 32768 - 1638 - 4095), true)
+  // 大窗门槛随摘要上限抬高（131k：6553）
+  assert.equal(shouldShrinkReplay(131072, 117000), false) // 动态 7519 ≥ 6553
+  assert.equal(shouldShrinkReplay(131072, 120000), true)  // 动态 4519 < 6553
+  // 窗口完全装不下摘要（dynamic=null）也归入降级
+  assert.equal(shouldShrinkReplay(32768, 31000), true)
+})
+
+/** 摘要回放判定用的会话桩：system + 阴影区 + 保留尾巴，按 token 估算计价。 */
+function replaySession(tailChars) {
+  const events = [
+    { type: 'system/message', data: { role: 'system', content: [{ type: 'text', text: 'SYS' }] } },
+    { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'SHADOW_START ' + 'x'.repeat(4000) }] } },
+    { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'TAIL_MARKER ' + 'y'.repeat(tailChars) }] } },
+  ]
+  return summarySession(events)
+}
+
+const replayMeter = { estimateMessage: (message) => Math.ceil(JSON.stringify(message).length / 4) }
+
+test('compaction: full-tail 回放预算不足时降级为只回放阴影区', () => {
+  const selection = { shadowedSeqs: [1] }
+  // 常态：回放全量（含尾巴）以命中 KV 缓存
+  const kept = pickReplayInput(replaySession(200), selection, { meter: replayMeter, fullTail: true, windowSize: 32768 })
+  assert.equal(kept.degraded, false)
+  assert.ok(JSON.stringify(kept.input).includes('TAIL_MARKER'), '常态回放含保留尾巴')
+  assert.ok(JSON.stringify(kept.input).includes('SHADOW_START'), '常态回放含阴影区')
+  // 尾巴吃到窗口大半：可用预算跌破门槛 → 只回放阴影区
+  const shrunk = pickReplayInput(replaySession(200000), selection, { meter: replayMeter, fullTail: true, windowSize: 32768 })
+  assert.equal(shrunk.degraded, true)
+  assert.equal(shrunk.windowSize, 32768)
+  assert.ok(shrunk.replayTokens > 20000)
+  assert.ok(JSON.stringify(shrunk.input).includes('SHADOW_START'), '降级回放仍含阴影区')
+  assert.ok(!JSON.stringify(shrunk.input).includes('TAIL_MARKER'), '降级回放不含保留尾巴')
+  // 非 full-tail 档（legacy / merge）本来就是阴影区，不参与降级判定
+  const legacy = pickReplayInput(replaySession(200000), selection, { meter: replayMeter, fullTail: false, windowSize: 32768 })
+  assert.equal(legacy.degraded, false)
+  assert.ok(!JSON.stringify(legacy.input).includes('TAIL_MARKER'))
+  // 窗口未知（适配器未声明 contextWindow）→ 保持 full-tail
+  const unknown = pickReplayInput(replaySession(200000), selection, { meter: replayMeter, fullTail: true })
+  assert.equal(unknown.degraded, false)
+  assert.ok(JSON.stringify(unknown.input).includes('TAIL_MARKER'))
 })
 
 // --- 区间选取：纯检查点守卫与非单调 seq 回归（静夜思会话 [130,130] / [148,144]） ---
@@ -564,6 +643,59 @@ test('压缩后冷却：同一 turn 内不再裁剪/压缩，跨 turn 恢复', (
   // 下一次 turn/start 解除
   assert.equal(nextCooldownState(true, 'turn/start'), false)
   assert.equal(nextCooldownState(false, 'turn/start'), false)
+})
+
+test('compactIfNeeded: 冷却只挡压力路径，溢出分支仍在冷却中兜底压缩', async () => {
+  const engine = Object.create(LocalCompactionEngine.prototype)
+  engine.config = {
+    compactionMode: 'merge-full-tail-request',
+    thresholdRatio: 0.7,
+    retainRatio: 0.16,
+    summaryReserveTokens: 10240,
+    summarizationProvider: '',
+    summarizationModel: '',
+    compactionRetries: 1,
+    maxOverflowRetries: 1,
+    auto: true,
+  }
+  engine.cooledSessions = new WeakMap()
+  engine.warnedTargets = new Set()
+  engine.overflowRetries = new WeakMap()
+  const events = [
+    { type: 'system/message', data: {} },
+    { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'first' }] } },
+    { type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'second' }] } },
+  ]
+  const session = {
+    surface: { nodes: [0, 1, 2], replaceGeneration: 0 },
+    eventAt: (seq) => (events[seq] === undefined ? undefined : { ...events[seq], seq }),
+    deriveEventMessage: (event) => (event === undefined || event.type !== 'user/message' ? null : event.data),
+    requestHeader: () => ({ config: { provider: 'local', model: 'm', maxTokens: 8192 } }),
+  }
+  const measurement = { nodes: [{ seq: 0, tokens: 10 }, { seq: 1, tokens: 5000 }, { seq: 2, tokens: 5000 }], totalTokens: 10010 }
+  engine.ctx = {
+    tokenMeter: { measure: () => measurement },
+    get: () => undefined,
+    logger: { warn: () => {}, info: () => {} },
+  }
+  const calls = []
+  engine.compactRegion = async (start, end) => {
+    calls.push({ start, end })
+    return { shadowedSeqs: [start], shadowedRange: { start, end }, shadowedTokenCount: 5000 }
+  }
+  engine.afterCompaction = () => {}
+  const agent = { session }
+
+  // 本回合已压过一次（冷却置位）→ 再次溢出必须仍走压缩，否则请求硬失败
+  engine.cooledSessions.set(session, true)
+  const overflowed = await engine.compactIfNeeded(agent, 'context-overflow')
+  assert.equal(calls.length, 1, '冷却中溢出分支仍应压缩')
+  assert.equal(overflowed.shadowedRange.start, 1) // 尾巴按 retainTokens=0 只剩最后一条
+
+  // 同一冷却状态下压力路径仍被挡住（不重复压缩）
+  const pressured = await engine.compactIfNeeded(agent, 'pressure')
+  assert.equal(pressured, null)
+  assert.equal(calls.length, 1, '冷却只挡压力路径')
 })
 
 test('compaction-math: retainRatio 必须严格小于 thresholdRatio（0.10~0.16 为建议区间）', () => {
