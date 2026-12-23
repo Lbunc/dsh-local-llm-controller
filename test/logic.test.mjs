@@ -57,6 +57,7 @@ import {
   summaryReplayFloor,
   shouldShrinkReplay,
   pickReplayInput,
+  conversationReasoningEffort,
   LocalCompactionEngine,
 } from '../lib/compaction.js'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
@@ -643,6 +644,31 @@ test('压缩后冷却：同一 turn 内不再裁剪/压缩，跨 turn 恢复', (
   // 下一次 turn/start 解除
   assert.equal(nextCooldownState(true, 'turn/start'), false)
   assert.equal(nextCooldownState(false, 'turn/start'), false)
+})
+
+// --- 摘要调用的推理等级继承：prompt 前缀对齐（KV 缓存命中） ---
+
+test('conversationReasoningEffort: 目标为会话自身路由时继承请求头的 reasoningEffort', () => {
+  // Qwen4 模板把 effort 值渲染进 prompt 首块；摘要调用不继承就会在第 9 个 token
+  // 与对话分叉（实测 lcp=9），整段 KV 前缀缓存作废。
+  const session = {
+    requestHeader: () => ({ config: { provider: 'dsh-local', model: 'Qwen4-35B-A3B-UD-IQ4_NL', reasoningEffort: 'medium' } }),
+  }
+  assert.equal(conversationReasoningEffort(session, { provider: 'dsh-local', model: 'Qwen4-35B-A3B-UD-IQ4_NL' }), 'medium')
+})
+
+test('conversationReasoningEffort: 跨模型目标 / 无头 / 无等级 → undefined', () => {
+  const withEffort = { requestHeader: () => ({ config: { provider: 'dsh-local', model: 'm', reasoningEffort: 'high' } }) }
+  // 云端摘要目标（另一模型）：不传——不共享 KV 缓存，且等级可能不被目标模型支持
+  assert.equal(conversationReasoningEffort(withEffort, { provider: 'deepseek', model: 'deepseek-chat' }), undefined)
+  // 头里没有 reasoningEffort：不传（普通轮同样不传，双方都回退 profile 默认 → 仍对齐）
+  const noEffort = { requestHeader: () => ({ config: { provider: 'dsh-local', model: 'm' } }) }
+  assert.equal(conversationReasoningEffort(noEffort, { provider: 'dsh-local', model: 'm' }), undefined)
+  // 尚无路由头 / 空请求头
+  assert.equal(conversationReasoningEffort({ requestHeader: () => ({}) }, { provider: 'dsh-local', model: 'm' }), undefined)
+  assert.equal(conversationReasoningEffort({ requestHeader: () => undefined }, { provider: 'dsh-local', model: 'm' }), undefined)
+  // 头里 provider/model 为空 → routedTarget 为 undefined
+  assert.equal(conversationReasoningEffort({ requestHeader: () => ({ config: { provider: '', model: '' } }) }, { provider: 'dsh-local', model: 'm' }), undefined)
 })
 
 test('compactIfNeeded: 冷却只挡压力路径，溢出分支仍在冷却中兜底压缩', async () => {
