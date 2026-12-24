@@ -46,7 +46,7 @@ import {
   selectCtxRecords,
   parseArgs,
 } from '../lib/report-cli.mjs'
-import { marginTokens, MIN_SUMMARY_CALL_BUDGET_TOKENS, resolveSpec, summaryCallBudget, summaryCapTokens } from '../lib/compaction-math.js'
+import { marginTokens, MIN_SUMMARY_CALL_BUDGET_TOKENS, resolveSpec, summaryCallBudget, summaryCapTokens, utilizationSummaryTarget } from '../lib/compaction-math.js'
 import {
   selectCompactableRange,
   resolveCompactionPlan,
@@ -58,9 +58,12 @@ import {
   shouldShrinkReplay,
   pickReplayInput,
   conversationReasoningEffort,
+  thresholdBindingLabel,
+  resolveConfig as resolveCompactionEngineConfig,
   LocalCompactionEngine,
 } from '../lib/compaction.js'
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
+import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 
 test('deriveModelNames: slugifies a GGUF filename into alias + provider key', () => {
   const d = deriveModelNames('Qwen3.6-35B-A3B-Q8_K.gguf')
@@ -385,14 +388,14 @@ test('compaction-math: 默认触发比例为 0.7，maxTokens 改动后阈值自�
   }
 })
 
-test('compaction-math: 尾巴封顶保证压缩后总占用低于阈值（根治二次触发）', () => {
+test('compaction-math: 尾巴按 floor(0.25T) 封顶并受比例约束（summaryUpper 仅保留兼容字段）', () => {
   for (const [w, reserved] of [[32768, 8192], [65536, 16384], [131072, 32768], [150000, 37500]]) {
     const spec = resolveSpec({ windowSize: w, reserved })
-    // 压缩后总占用上界 = 尾巴 + 摘要预留 ≤ 阈值 − 边距
-    assert.ok(spec.retainTokens + spec.summaryUpper <= spec.thresholdTokens, `W=${w}`)
-    // 尾巴同时受比例约束（0.16×消息预算）
+    assert.equal(spec.tailCap, Math.floor(0.25 * spec.thresholdTokens), `W=${w} tailCap`)
+    assert.ok(spec.retainTokens <= spec.tailCap, `W=${w}`)
     assert.ok(spec.retainTokens <= Math.floor((w - reserved) * 0.16), `W=${w}`)
     assert.ok(spec.retainTokens > 0, `W=${w}`)
+    assert.equal(spec.summaryUpper, spec.summaryCap) // 兼容字段保留，内部计算不再使用
   }
 })
 
@@ -404,14 +407,16 @@ test('compaction-math: summaryCallBudget 按剩余空间推导，不足跳过阈
   assert.equal(summaryCallBudget(32768, 32768 - 1638 - 4095, 1638), null) // 4095 < 4096
 })
 
-test('compaction-math: summaryCapTokens 取窗口 10% 地板与现状线的大者', () => {
-  assert.equal(summaryCapTokens(32768), 8192)         // 小窗：0.1W 线低于现状线，取现状线（32k→8k）
-  assert.equal(summaryCapTokens(102400), 10240)       // 交叉点：0.1W 线与 reserve 封顶线相等
-  assert.equal(summaryCapTokens(131072), 13107)       // 大窗：地板接管（131k→13107）
-  assert.equal(summaryCapTokens(262144), 26214)       // 地板接管（256k→26214）
-  assert.equal(summaryCapTokens(262144, 6000), 26214) // reserve 小于地板：地板接管，压不到地板之下
-  assert.equal(summaryCapTokens(1048576), 104857)     // 摘要预算随窗口放大（1M→104857）
-  assert.ok(summaryCapTokens(2048) >= 1024)           // 下限保护
+test('compaction-math: summaryCapTokens 为 max(8192, floor(0.1W)) 并忽略已废弃的 summaryReserveTokens', () => {
+  assert.equal(summaryCapTokens(32768), 8192)         // 8192 地板（32k→8k）
+  assert.equal(summaryCapTokens(65536), 8192)         // 64k：0.1W=6553 < 8192 → 8192
+  assert.equal(summaryCapTokens(102400), 10240)       // 102.4k 后纯 10% 曲线
+  assert.equal(summaryCapTokens(131072), 13107)       // 131k→13107
+  assert.equal(summaryCapTokens(262144), 26214)       // 256k→26214
+  assert.equal(summaryCapTokens(262144, 6000), 26214) // 旧第二参数被忽略
+  assert.equal(summaryCapTokens(262144, 200000), 26214)
+  assert.equal(summaryCapTokens(1048576), 104857)     // 1M→104857
+  assert.equal(summaryCapTokens(2048), 8192)          // 下限固定 8192
 })
 
 test('compaction-math: 阈值加入摘要安全项，小窗被摘要上限压低', () => {
@@ -422,7 +427,7 @@ test('compaction-math: 阈值加入摘要安全项，小窗被摘要上限压低
   const small = resolveSpec({ windowSize: 32768, reserved: 0, thresholdRatio: 0.9 })
   assert.equal(small.thresholdTokens, 32768 - summaryCapTokens(32768) - marginTokens(32768)) // 22938
   assert.ok(small.thresholdTokens < Math.floor(32768 * 0.9))
-  // summaryUpper 与摘要上限取同一值
+  // summaryUpper 兼容字段与摘要上限取同一值
   assert.equal(small.summaryUpper, summaryCapTokens(32768))
 })
 
@@ -443,7 +448,7 @@ test('compaction: 摘要回放降级门槛为 max(2048, 摘要上限的一半)',
   assert.equal(summaryReplayFloor(32768), 4096)    // 上限 8192 → 一半
   assert.equal(summaryReplayFloor(131072), 6553)   // 上限 13107 → 一半
   assert.equal(summaryReplayFloor(262144), 13107)  // 上限 26214 → 一半
-  assert.equal(summaryReplayFloor(32768, 0), 2048) // 上限落到 3276 → 一半 1638 < 2048 保底
+  assert.equal(summaryReplayFloor(32768, 0), 4096) // 旧 reserve 参数忽略，上限仍为 8192 → 一半 4096
   // 预算恰好等于门槛（4096，同时是摘要上限的一半）时不降级（常态保 full-tail 的 KV 命中）
   assert.equal(shouldShrinkReplay(32768, 32768 - 1638 - 4096), false)
   // 4095：跌破跳过阈值（MIN_SUMMARY_CALL_BUDGET_TOKENS）→ 动态预算 null → 归入降级
@@ -728,10 +733,263 @@ test('compactIfNeeded: 冷却只挡压力路径，溢出分支仍在冷却中兜
   assert.equal(calls.length, 1, '冷却只挡压力路径')
 })
 
-test('compaction-math: retainRatio 必须严格小于 thresholdRatio（0.10~0.16 为建议区间）', () => {
+test('compaction-math: retainRatio 只校验各自 (0, 1]，与 thresholdRatio 解耦', () => {
   assert.ok(resolveSpec({ windowSize: 262144, retainRatio: 0.1 }).retainTokens > 0)
   assert.ok(resolveSpec({ windowSize: 262144, retainRatio: 0.16 }).retainTokens > 0)
-  assert.throws(() => resolveSpec({ windowSize: 131072, thresholdRatio: 0.2, retainRatio: 0.3 }), /retainRatio/)
+  // 交叉比例不再拒绝：K 由 tailCap = floor(0.25T) 封顶
+  const relaxed = resolveSpec({ windowSize: 131072, reserved: 32768, thresholdRatio: 0.2, retainRatio: 0.3 })
+  assert.equal(relaxed.thresholdTokens, 26214)
+  assert.equal(relaxed.retainTokens, Math.min(29491, 6553))
+  assert.throws(() => resolveSpec({ windowSize: 131072, retainRatio: 0 }), /retainRatio/)
+  assert.throws(() => resolveSpec({ windowSize: 131072, retainRatio: 1.5 }), /retainRatio/)
+  assert.throws(() => resolveSpec({ windowSize: 131072, thresholdRatio: 0 }), /thresholdRatio/)
+})
+
+// --- 阈值模式：default（三线取最小）与 utilization（方案 B） ---
+
+test('thresholdMode: 默认 default 且溢出重试为 1，utilization 默认溢出重试为 3，显式配置优先且非法模式报错', () => {
+  const def = resolveCompactionEngineConfig({})
+  assert.equal(def.thresholdMode, 'default')
+  assert.equal(def.maxOverflowRetries, 1)
+  assert.equal(def.thresholdRatio, 0.7)
+  assert.equal(def.summaryReserveTokens, 10240) // 兼容字段保留，数值不再参与计算
+  assert.equal(def.compactionRetries, 1)
+  assert.equal(def.compactionMode, 'merge-full-tail-request')
+
+  assert.equal(resolveCompactionEngineConfig({ thresholdMode: 'default' }).maxOverflowRetries, 1)
+  assert.equal(resolveCompactionEngineConfig({ thresholdMode: 'default', maxOverflowRetries: 4 }).maxOverflowRetries, 4)
+  const util = resolveCompactionEngineConfig({ thresholdMode: 'utilization' })
+  assert.equal(util.thresholdMode, 'utilization')
+  assert.equal(util.maxOverflowRetries, 3)
+  assert.equal(util.compactionRetries, 1, 'utilization 只改溢出恢复重试，普通压缩重试保持 1')
+  assert.equal(util.compactionMode, 'merge-full-tail-request', '阈值模式与裁剪模式正交')
+  assert.equal(resolveCompactionEngineConfig({ thresholdMode: 'utilization', compactionMode: 'merge' }).compactionMode, 'merge')
+  assert.equal(resolveCompactionEngineConfig({ thresholdMode: 'utilization', maxOverflowRetries: 0 }).maxOverflowRetries, 0)
+  assert.equal(resolveCompactionEngineConfig({ thresholdMode: 'utilization', maxOverflowRetries: 5 }).maxOverflowRetries, 5)
+
+  assert.throws(() => resolveCompactionEngineConfig({ thresholdMode: 'bogus' }), /thresholdMode/)
+  assert.throws(() => resolveCompactionEngineConfig({ thresholdMode: 123 }), /thresholdMode/)
+  assert.throws(() => resolveSpec({ windowSize: 32768, thresholdMode: 'bogus' }), /thresholdMode/)
+  // retainRatio 与 thresholdRatio 交叉约束已移除；各自范围约束保留
+  assert.equal(resolveCompactionEngineConfig({ thresholdMode: 'default', thresholdRatio: 0.2, retainRatio: 0.3 }).retainRatio, 0.3)
+  assert.doesNotThrow(() => resolveCompactionEngineConfig({ thresholdMode: 'utilization', thresholdRatio: 0.2, retainRatio: 0.3 }))
+  assert.throws(() => resolveCompactionEngineConfig({ thresholdRatio: 0 }), /thresholdRatio/)
+  assert.throws(() => resolveCompactionEngineConfig({ retainRatio: 0 }), /retainRatio/)
+  assert.throws(() => resolveCompactionEngineConfig({ retainRatio: 1.2 }), /retainRatio/)
+})
+
+test('thresholdMode: default 与显式 default 的 resolveSpec 逐字段一致，四档触发点与保留量不变', () => {
+  for (const [windowSize, reserved] of [[32768, 8192], [131072, 32768], [262144, 65536], [1048576, 262144], [131072, 0]]) {
+    const implicit = resolveSpec({ windowSize, reserved })
+    const explicit = resolveSpec({ windowSize, reserved, thresholdMode: 'default' })
+    assert.deepEqual(explicit, implicit)
+  }
+  const defaults = [
+    [32768, 8192, 22937, 3932],
+    [131072, 32768, 91750, 15728],
+    [262144, 65536, 183500, 31457],
+    [1048576, 262144, 734003, 125829],
+  ]
+  for (const [windowSize, reserved, expectedT, expectedK] of defaults) {
+    const spec = resolveSpec({ windowSize, reserved })
+    assert.equal(spec.thresholdTokens, expectedT)
+    assert.equal(spec.retainTokens, expectedK)
+  }
+})
+
+test('thresholdMode: utilization 阈值公式、绑定线与保留尾巴（maxTokens = c/4）', () => {
+  const expected = [
+    { W: 32768, reserved: 8192, Q: 6144, lineQ: 24986, cap: 30146, T: 24986, label: '摘要预算目标线', tailCap: 6246, K: 3932 },
+    { W: 131072, reserved: 32768, Q: 8192, lineQ: 116327, cap: 120586, T: 116327, label: '摘要预算目标线', tailCap: 29081, K: 15728 },
+    { W: 262144, reserved: 65536, Q: 16384, lineQ: 237568, cap: 241172, T: 237568, label: '摘要预算目标线', tailCap: 59392, K: 31457 },
+    { W: 1048576, reserved: 262144, Q: 16384, lineQ: 1024000, cap: 964689, T: 964689, label: '92%比例帽线', tailCap: 241172, K: 125829 },
+  ]
+  for (const row of expected) {
+    assert.equal(utilizationSummaryTarget(row.W), row.Q)
+    const spec = resolveSpec({ windowSize: row.W, reserved: row.reserved, thresholdMode: 'utilization' })
+    assert.equal(spec.thresholdTokens, row.T, `W=${row.W} T`)
+    assert.equal(spec.summaryTargetLine, row.lineQ)
+    assert.equal(spec.proportional, row.cap)
+    assert.equal(spec.tailCap, row.tailCap)
+    assert.equal(spec.retainTokens, row.K, `W=${row.W} K`)
+    assert.equal(thresholdBindingLabel(spec, row.W, row.reserved, 'utilization'), row.label)
+    // 默认模式不被新分支污染
+    assert.notEqual(resolveSpec({ windowSize: row.W, reserved: row.reserved }).thresholdTokens, row.T)
+  }
+  const tieSpec = { margin: 100, proportional: 700, summaryCap: 200, thresholdTokens: 700 }
+  assert.equal(thresholdBindingLabel(tieSpec, 1000, 200, 'default'), '比例线+压力线+摘要线')
+  const tiny = resolveSpec({ windowSize: 2048, reserved: 512, thresholdMode: 'utilization' })
+  assert.equal(tiny.thresholdTokens, 0)
+  assert.equal(tiny.retainTokens, 0)
+  assert.equal(tiny.tailCap, 0)
+})
+
+test('thresholdMode: utilization 摘要额度不与 summaryCap 取小，回放降级门槛统一 4096，判定与结果一次复用', () => {
+  assert.equal(cappedSummaryBudget(131072, 90000, 10240), 13107)
+  assert.equal(cappedSummaryBudget(131072, 90000, 10240, 'default'), 13107)
+  assert.equal(cappedSummaryBudget(131072, 90000, 10240, 'utilization'), 34519)
+  for (const mode of ['default', 'utilization']) {
+    assert.equal(cappedSummaryBudget(32768, 32768 - 1638 - 4096, 10240, mode), 4096)
+    assert.equal(cappedSummaryBudget(32768, 32768 - 1638 - 4095, 10240, mode), null)
+  }
+  assert.equal(summaryReplayFloor(131072, 10240, 'default'), 6553)
+  assert.equal(summaryReplayFloor(131072, 10240, 'utilization'), 4096)
+  assert.equal(summaryReplayFloor(262144, 10240, 'utilization'), 4096)
+  assert.equal(shouldShrinkReplay(131072, 120000), true)
+  assert.equal(shouldShrinkReplay(131072, 120000, 10240, 'default'), true)
+  assert.equal(shouldShrinkReplay(131072, 120000, 10240, 'utilization'), false)
+  assert.equal(shouldShrinkReplay(131072, 120424, 10240, 'utilization'), true) // 预算 4095
+
+  // shouldShrinkReplay 与公开的 budget / floor 逐点等价（跨两模式与边界网格）
+  for (const mode of ['default', 'utilization']) {
+    for (const windowSize of [8192, 32768, 131072, 262144]) {
+      for (let replay = 0; replay <= windowSize; replay += 512) {
+        const budget = cappedSummaryBudget(windowSize, replay, 10240, mode)
+        const floor = summaryReplayFloor(windowSize, 10240, mode)
+        assert.equal(shouldShrinkReplay(windowSize, replay, 10240, mode), budget === null || budget < floor, `${mode} W=${windowSize} R=${replay}`)
+      }
+    }
+  }
+
+  const selection = { shadowedSeqs: [1] }
+  let messageCount = 0
+  pickReplayInput(replaySession(200), selection, { meter: { estimateMessage: () => { messageCount += 1; return 0 } }, fullTail: true, windowSize: 131072 })
+  const fixedMeter = { estimateMessage: () => 120000 / messageCount } // 总回放精确 120000
+  const defReplay = pickReplayInput(replaySession(200), selection, { meter: fixedMeter, fullTail: true, windowSize: 131072 })
+  assert.equal(defReplay.degraded, true)
+  assert.equal(defReplay.budget, 4519)
+  assert.equal(defReplay.floor, 6553)
+  assert.ok(!JSON.stringify(defReplay.input).includes('TAIL_MARKER'))
+  const utilReplay = pickReplayInput(replaySession(200), selection, { meter: fixedMeter, fullTail: true, windowSize: 131072, thresholdMode: 'utilization' })
+  assert.equal(utilReplay.degraded, false)
+  assert.ok(JSON.stringify(utilReplay.input).includes('TAIL_MARKER'), 'utilization 预算 4519 ≥ 4096 时不砍保留尾巴回放')
+  // utilization 预算 null 触发降级时带出的预算与 floor 精确可复用
+  const utilNull = pickReplayInput(replaySession(200), selection, { meter: { estimateMessage: () => 120000 }, fullTail: true, windowSize: 32768, thresholdMode: 'utilization' })
+  assert.equal(utilNull.degraded, true)
+  assert.equal(utilNull.budget, null)
+  assert.equal(utilNull.floor, 4096)
+})
+
+test('summaryReserveTokens: 显式配置不报错但忽略数值，构造时只打一次弃用警告', async () => {
+  const { createRequire } = await import('node:module')
+  const { pathToFileURL } = await import('node:url')
+  const req = createRequire(import.meta.url)
+  const cordisRequire = createRequire(req.resolve('@deepseek-ai/dsh-compaction'))
+  const { Context } = await import(pathToFileURL(cordisRequire.resolve('@deepseek-ai/cordis')).href)
+  const makeCtx = (warnings) => {
+    const ctx = new Context() // 每个实例独立 root，避免 compaction service 重复注册
+    ctx.logger = { warn: (m) => warnings.push(m), info: () => {}, error: () => {} }
+    return ctx
+  }
+  const warnings1 = []
+  new LocalCompactionEngine(makeCtx(warnings1), { auto: false, summaryReserveTokens: 999 })
+  assert.equal(warnings1.length, 1)
+  assert.match(warnings1[0], /summaryReserveTokens 已弃用/)
+
+  const warnings2 = []
+  new LocalCompactionEngine(makeCtx(warnings2), { auto: false })
+  assert.equal(warnings2.length, 0, '未显式配置旧键时不打弃用警告')
+
+  assert.deepEqual(resolveSpec({ windowSize: 32768, reserved: 8192, summaryReserveTokens: 1 }), resolveSpec({ windowSize: 32768, reserved: 8192, summaryReserveTokens: 500000 }))
+  assert.equal(cappedSummaryBudget(32768, 20000, 1), cappedSummaryBudget(32768, 20000, 500000))
+})
+
+/** 压力路径集成桩：surface 计量可变，compactRegion 打桩记录触发次数。 */
+function pressureEngineStub(thresholdMode, windowSize, initialSurface, reserved) {
+  const events = [0, 1, 2, 3].map((seq) => ({ type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'm' + seq }] }, seq }))
+  const session = {
+    seq: events.length,
+    surface: { nodes: [0, 1, 2, 3], replaceGeneration: 0 },
+    eventAt: (seq) => events[seq],
+    deriveEventMessage: (event) => (event?.type === 'user/message' ? event.data : null),
+    requestHeader: () => ({ config: { provider: 'local', model: 'm', maxTokens: reserved } }),
+  }
+  let surfaceTotal = initialSurface
+  const nodes = [0, 1, 2, 3].map((seq) => ({ seq, tokens: 60000, heuristicTokens: 60000 }))
+  let compactCalls = 0
+  const engine = Object.create(LocalCompactionEngine.prototype)
+  engine.config = resolveCompactionEngineConfig({ thresholdMode, compactionRetries: 0 })
+  engine.cooledSessions = new WeakMap()
+  engine.warnedTargets = new Set()
+  engine.overflowRetries = new WeakMap()
+  engine.overflowAgents = new WeakMap()
+  engine.ctx = {
+    tokenMeter: { measure: () => ({ nodes, totalTokens: surfaceTotal }) },
+    llm: { resolveModelInfo: async () => ({ context: { contextWindow: windowSize } }) },
+    logger: { info: () => {}, warn: () => {} },
+    get: () => undefined,
+  }
+  engine.compactRegion = async () => {
+    compactCalls += 1
+    surfaceTotal = 50000
+    session.surface.replaceGeneration += 1
+    return { shadowedSeqs: [0], shadowedRange: { start: 0, end: 0 }, shadowedTokenCount: 60000 }
+  }
+  const agent = { session }
+  return { engine, agent, calls: () => compactCalls, regionThresholdMode: () => engine.regionDependencies(agent).thresholdMode }
+}
+
+test('thresholdMode: compactIfNeeded 压力路径按模式使用各自触发阈值与尾巴', async () => {
+  // 256K surface=200000：default 阈值 183500 触发；utilization 阈值 237568 不触发
+  const def = pressureEngineStub('default', 262144, 200000, 65536)
+  assert.equal(def.regionThresholdMode(), 'default')
+  const defResult = await def.engine.compactIfNeeded(def.agent, 'pressure')
+  assert.notEqual(defResult, null)
+  assert.equal(def.calls(), 1)
+
+  const utilBelow = pressureEngineStub('utilization', 262144, 200000, 65536)
+  assert.equal(utilBelow.regionThresholdMode(), 'utilization')
+  assert.equal(await utilBelow.engine.compactIfNeeded(utilBelow.agent, 'pressure'), null)
+  assert.equal(utilBelow.calls(), 0)
+
+  // utilization 刚低于阈值不触发，等于阈值（237568）触发
+  const utilJustBelow = pressureEngineStub('utilization', 262144, 237567, 65536)
+  assert.equal(await utilJustBelow.engine.compactIfNeeded(utilJustBelow.agent, 'pressure'), null)
+  const utilAtThreshold = pressureEngineStub('utilization', 262144, 237568, 65536)
+  assert.notEqual(await utilAtThreshold.engine.compactIfNeeded(utilAtThreshold.agent, 'pressure'), null)
+  assert.equal(utilAtThreshold.calls(), 1)
+})
+
+test('thresholdMode: 溢出恢复重试 handler 在 default 允许 1 次、utilization 允许 3 次（冷却中仍生效）', async () => {
+  for (const [thresholdMode, maxRetries] of [['default', 1], ['utilization', 3], ['utilization', 2]]) {
+    const events = [{ type: 'turn/start', data: { turn: 1 }, seq: 0 }, { type: 'user/message', data: { role: 'user', content: [] }, seq: 1 }]
+    const session = {
+      seq: events.length,
+      surface: { nodes: [1], replaceGeneration: 0 },
+      eventAt: (seq) => events[seq],
+      deriveEventMessage: (event) => event?.data ?? null,
+      requestHeader: () => ({ config: { provider: 'local', model: 'm' } }),
+    }
+    const agent = { session }
+    const handlers = {}
+    const engine = Object.create(LocalCompactionEngine.prototype)
+    engine.config = resolveCompactionEngineConfig(thresholdMode === 'utilization' && maxRetries === 2 ? { thresholdMode, maxOverflowRetries: 2 } : { thresholdMode })
+    engine.warnedTargets = new Set()
+    engine.overflowRetries = new WeakMap()
+    engine.overflowAgents = new WeakMap()
+    engine.cooledSessions = new WeakMap()
+    engine.cooledSessions.set(session, true) // 验证冷却不会拦截溢出恢复
+    engine.ctx = { on: (event, fn) => { handlers[event] = fn }, logger: { info: () => {}, warn: () => {} } }
+    let compactCalls = 0
+    engine.compactIfNeeded = async (_agent, trigger) => {
+      assert.equal(trigger, 'context-overflow')
+      compactCalls += 1
+      session.surface.replaceGeneration += 1
+      return { shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 }, shadowedTokenCount: 10 }
+    }
+    engine._registerAutomaticCompaction()
+    const onError = handlers['agent/request-error']
+    const next = async () => ({ kind: 'next' })
+    for (let i = 0; i < maxRetries; i += 1) {
+      const action = await onError({ agent, failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE }, signal: { aborted: false } }, next)
+      assert.deepEqual(action, { kind: 'retry' }, `${thresholdMode} 第 ${i + 1} 次溢出应恢复重试`)
+    }
+    assert.equal(compactCalls, maxRetries)
+    // 第 maxRetries + 1 次连续溢出不再恢复，交回下游 next()
+    const exhausted = await onError({ agent, failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE }, signal: { aborted: false } }, next)
+    assert.deepEqual(exhausted, { kind: 'next' })
+    assert.equal(compactCalls, maxRetries)
+  }
 })
 
 // ---------------------------------------------------------------------------
