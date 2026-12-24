@@ -46,7 +46,7 @@ import {
   selectCtxRecords,
   parseArgs,
 } from '../lib/report-cli.mjs'
-import { marginTokens, resolveSpec, summaryCallBudget, summaryCapTokens } from '../lib/compaction-math.js'
+import { marginTokens, MIN_SUMMARY_CALL_BUDGET_TOKENS, resolveSpec, summaryCallBudget, summaryCapTokens } from '../lib/compaction-math.js'
 import {
   selectCompactableRange,
   resolveCompactionPlan,
@@ -396,11 +396,12 @@ test('compaction-math: 尾巴封顶保证压缩后总占用低于阈值（根治
   }
 })
 
-test('compaction-math: summaryCallBudget 按剩余空间推导，不足 1024 返回 null', () => {
+test('compaction-math: summaryCallBudget 按剩余空间推导，不足跳过阈值（4096）返回 null', () => {
+  assert.equal(MIN_SUMMARY_CALL_BUDGET_TOKENS, 4096) // 依据实测摘要输出分布（见常量 JSDoc）
   assert.equal(summaryCallBudget(32768, 20000, 1638), 11130)
   assert.equal(summaryCallBudget(131072, 90000, 6553), 34519)
-  assert.equal(summaryCallBudget(32768, 30106, 1638), 1024) // 边界：恰为下限
-  assert.equal(summaryCallBudget(32768, 30107, 1638), null) // 1023 < 1024
+  assert.equal(summaryCallBudget(32768, 32768 - 1638 - 4096, 1638), 4096) // 边界：恰为门槛
+  assert.equal(summaryCallBudget(32768, 32768 - 1638 - 4095, 1638), null) // 4095 < 4096
 })
 
 test('compaction-math: summaryCapTokens 取窗口 10% 地板与现状线的大者', () => {
@@ -428,8 +429,10 @@ test('compaction-math: 阈值加入摘要安全项，小窗被摘要上限压低
 test('compaction: cappedSummaryBudget 取动态预算与自适应上限的较小者', () => {
   // 大窗：动态预算大，被窗口 10% 地板绑定（131k→13107）
   assert.equal(cappedSummaryBudget(131072, 90000, 10240), 13107)
-  // 小窗：动态预算小（< cap），由动态预算绑定
-  assert.equal(cappedSummaryBudget(32768, 30000, 10240), summaryCallBudget(32768, 30000, marginTokens(32768)))
+  // 小窗：动态预算低于跳过阈值（4096）→ null，不再发出注定截断的请求（回归：旧门槛 1024 时会返回 1130）
+  assert.equal(cappedSummaryBudget(32768, 30000, 10240), null) // 动态 1130 < 4096
+  // 动态预算越过门槛后仍由动态值绑定
+  assert.equal(cappedSummaryBudget(32768, 24000, 10240), 7130) // min(8192, 32768 − 24000 − 1638)
   // 上限抬开后动态余量绑定（回归）：min(26214, 262144 − 233331 − 8192) = 20621
   assert.equal(cappedSummaryBudget(262144, 233331, 10240), 20621)
   // 剩余空间不足 → null（降级）
@@ -441,8 +444,9 @@ test('compaction: 摘要回放降级门槛为 max(2048, 摘要上限的一半)',
   assert.equal(summaryReplayFloor(131072), 6553)   // 上限 13107 → 一半
   assert.equal(summaryReplayFloor(262144), 13107)  // 上限 26214 → 一半
   assert.equal(summaryReplayFloor(32768, 0), 2048) // 上限落到 3276 → 一半 1638 < 2048 保底
-  // 预算恰好等于门槛时不降级（常态保 full-tail 的 KV 命中）
+  // 预算恰好等于门槛（4096，同时是摘要上限的一半）时不降级（常态保 full-tail 的 KV 命中）
   assert.equal(shouldShrinkReplay(32768, 32768 - 1638 - 4096), false)
+  // 4095：跌破跳过阈值（MIN_SUMMARY_CALL_BUDGET_TOKENS）→ 动态预算 null → 归入降级
   assert.equal(shouldShrinkReplay(32768, 32768 - 1638 - 4095), true)
   // 大窗门槛随摘要上限抬高（131k：6553）
   assert.equal(shouldShrinkReplay(131072, 117000), false) // 动态 7519 ≥ 6553
