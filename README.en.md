@@ -20,7 +20,7 @@ The control page lives in Settings → Local LLM (left nav, below Agent Presets)
 
 ***
 
-> **Compatibility note**: DSH 0.1.7-rc.1 introduced massive internal changes. Plugin v2.1.0 and later target this architecture (RC branch only; other branches are not guaranteed to work).
+> **Compatibility note**: This plugin targets DSH 0.4.0-rc.1 (requires `>=0.4.0-rc.1`; the Host uses the `std:timer` service). The local compaction engine has not yet migrated to DSH 0.4's `agent/request-finish` event. Leaving that engine unmounted does not affect the controller or its settings page, but overflow auto-recovery will not run when local compaction is enabled on 0.4.
 
 ## Features
 
@@ -214,7 +214,7 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 | Exported class | LocalCompactionEngine, extending CompactionEngine from @deepseek-ai/dsh-compaction |
 | Replaces | @deepseek-ai/dsh-compaction-basic (the DSH built-in compaction engine) |
 | Runtime registration | The engine registers as ctx.compaction; the manual /compact command stays compatible |
-| Host dependencies | @deepseek-ai/dsh-* declared as >=0.1.7-rc.1, provided by the DSH host — future DSH upgrades require no version edits |
+| Host dependencies | @deepseek-ai/dsh-* declared as >=0.4.0-rc.1, provided by the DSH host — future DSH upgrades require no version edits |
 
 ### Differences from the DSH default
 
@@ -248,6 +248,8 @@ Mechanisms shared identically by both modes:
 - **Summary fallback ladder**: local summarization on the routed model (in default `merge-full-tail-request`, reuses KV prefix cache with auto-retry — 2 attempts total by default) → optional cloud summarization target → deterministic truncation-checkpoint fallback (model-free, so a failing summary model cannot stall compaction).
 - **Pre-pruning**: `legacy` prunes old tool results before compaction (skipping LLM summarization if that alone drops usage below threshold); `merge`/`merge-full-tail-request` prune the retained tail after the summary is committed.
 - **Summary replay span**: `legacy`/`merge` replay only the shadowed region (no retained tail); `merge-full-tail-request` replays the full conversation (including the tail) to hit the KV cache, falling back to shadowed-only replay when the summary budget drops below the mode's replay floor above, and returns to full-tail once the budget recovers.
+> **Compatibility note**: The behavior below describes the legacy `agent/request-error` path. DSH 0.4 removed that event and the local compaction engine has not migrated yet, so overflow recovery described in this section will not trigger when local compaction is enabled on 0.4.
+
 - **Overflow recovery**: on `CONTEXT_WINDOW_EXCEEDED` in `agent/request-error`, compacts and retries the model request. The overflow branch runs **before** the cooldown check (**cooldown never blocks overflow recovery**), and `{ kind: 'retry' }` continues inside the host `step()` loop **without re-running `agent/pre-step`** pressure checks. It is not an unconditional guarantee: an unclosed `compaction/start` lock, missing open turn, concurrent surface change, `range === null` (pure checkpoints or fully paired-away range) or the "checkpoint must be smaller than shadowed range" check failing can all abort recovery; once a retried request still overflows and `maxOverflowRetries` is exhausted, the original error is rethrown and the current turn ends (the session does not deadlock, but the turn fails). Silent `max_tokens` clamping (`max-tokens` finish) by the provider does not trigger this path either.
 - **Runtime logs**: all lines carry the `[local-compaction]` prefix; both `压力检查` and `pre-step 压力触发` print `阈值模式=<mode> 绑定=<binding>` (tied minimums joined with `+`: `比例线` / `压力线` / `摘要线` in default mode, `摘要预算目标线` / `92%比例帽线` in utilization mode), so the binding line can be verified directly.
 

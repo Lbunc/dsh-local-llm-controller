@@ -65,6 +65,11 @@ import {
 import { compactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 
+test('host dependencies use the current std:timer service key', () => {
+  assert.deepEqual(LocalLlmService.inject, ['subprocess', 'std:timer', 'settings'])
+  assert.equal(LocalLlmService.inject.includes('timer'), false)
+})
+
 test('deriveModelNames: slugifies a GGUF filename into alias + provider key', () => {
   const d = deriveModelNames('Qwen3.6-35B-A3B-Q8_K.gguf')
   assert.equal(d.alias, 'Qwen3.6-35B-A3B-Q8_K')

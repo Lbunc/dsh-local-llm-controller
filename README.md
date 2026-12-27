@@ -20,7 +20,7 @@
 
 ***
 
-> **兼容性说明**：DSH 0.1.7-rc.1 进行了大规模底层重构，本插件自 v2.1.0 起适配该架构（仅适配 RC 分支，其余分支不作保证）。
+> **兼容性说明**：本插件适配 DSH 0.4.0-rc.1（要求 `>=0.4.0-rc.1`，Host 使用 `std:timer` 服务）。本地压缩引擎尚未迁移到 DSH 0.4 的 `agent/request-finish` 事件；不挂载该引擎时不影响控制器和设置页，但在 0.4 上启用本地压缩后，上下文溢出的自动恢复不会生效。
 
 ## 特性
 
@@ -185,7 +185,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 | 导出类   | LocalCompactionEngine，继承 @deepseek-ai/dsh-compaction 的 CompactionEngine |
 | 替换对象  | @deepseek-ai/dsh-compaction-basic（DSH 内置压缩引擎）                           |
 | 运行时注册 | 引擎注册为 ctx.compaction，手动 /compact 命令自动兼容                                 |
-| 宿主依赖  | @deepseek-ai/dsh-\* 以 >=0.1.7-rc.1 声明，由 DSH 宿主提供，DSH 升级无需修改版本号          |
+| 宿主依赖  | @deepseek-ai/dsh-\* 以 >=0.4.0-rc.1 声明，由 DSH 宿主提供，DSH 升级无需修改版本号          |
 
 ### 与 DSH 默认压缩的区别
 
@@ -219,6 +219,8 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 - **摘要降级阶梯**：本地路由模型摘要（默认档 `merge-full-tail-request` 复用 KV 前缀缓存，自动重试，默认共 2 次尝试）→ 云端摘要目标（可选）→ 截断式检查点兜底（确定性构造，不依赖模型，避免摘要模型失败导致压缩流程卡死）。
 - **前置修剪**：`legacy` 在压缩前修剪旧工具结果（修剪后达标则跳过 LLM 摘要）；`merge`/`merge-full-tail-request` 在摘要提交后裁剪保留尾部。
 - **摘要回放范围**：`legacy`/`merge` 只回放阴影区（不含保留尾巴）；`merge-full-tail-request` 默认回放全部对话（含尾巴）以命中 KV 缓存，当可用摘要预算低于上表的回放降级门槛时自动改为只回放阴影区，预算恢复后自动回到 full-tail。
+> **兼容性注意**：下面描述的是旧版 DSH 的 `agent/request-error` 路径；DSH 0.4 已移除该事件，本地压缩引擎尚未迁移，因此在 0.4 上启用本地压缩后，本节所述的溢出恢复不会触发。
+
 - **溢出恢复**：请求报 `CONTEXT_WINDOW_EXCEEDED` 时进入 `agent/request-error` 恢复，压缩并重发模型请求。溢出分支排在冷却判断之前（**冷却不会拦截溢出恢复**），返回 `{ kind: 'retry' }` 后在宿主 `step()` 内直接重发，**不会重跑 `agent/pre-step` 压力检查**。但它不是无条件兜底：存在未闭合 `compaction/start` 锁、无开启回合、并发导致 surface 变化、`range === null`（纯检查点/区间收缩为空）或「检查点不小于阴影区」校验失败时会放弃本次恢复；若重发再次报窗口溢出，达到 `maxOverflowRetries` 后交回原错误并结束当前 turn（会话不锁死，但当轮失败）。若 provider 静默截断 `max_tokens`（`max-tokens` 结束）而非报溢出错误，也不会进入该恢复路径。
 - **运行日志**：全程携带 `[local-compaction]` 前缀；`压力检查` 与 `pre-step 压力触发` 均打印 `阈值模式=<mode> 绑定=<线名>`（同值并列最小用 `+` 连接，如 `比例线`、`压力线`、`摘要线`；利用率模式为 `摘要预算目标线`、`92%比例帽线`），可直接核对当前是哪条线绑定。
 
