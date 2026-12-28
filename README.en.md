@@ -20,7 +20,7 @@ The control page lives in Settings → Local LLM (left nav, below Agent Presets)
 
 ***
 
-> **Compatibility note**: This plugin targets DSH 0.4.0-rc.1 (requires `>=0.4.0-rc.1`; the Host uses the `std:timer` service). The local compaction engine has not yet migrated to DSH 0.4's `agent/request-finish` event. Leaving that engine unmounted does not affect the controller or its settings page, but overflow auto-recovery will not run when local compaction is enabled on 0.4.
+> **Compatibility note**: This plugin targets DSH 0.4.0-rc.1 (requires `>=0.4.0-rc.1`; the Host uses the `std:timer` service).
 
 ## Features
 

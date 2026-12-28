@@ -149,7 +149,7 @@ compaction/start → 摘要 → compaction/summary → 检查点节点（`<compa
 
 - **窗口真源在插件侧**（旧报告 §4.4/§8.5 问题仍在）：引擎信任适配器模型的 contextWindow（L1602–1605），插件按 `-c` 反写；fast(32768)/long(131072) 脱钩时引擎按 131072 算阈值、服务端实际 32768 → 必然溢出 → 落入 §5.1 的被动恢复兜底；
 - **思考档位吃掉摘要预算**：推荐配置下摘要输出仅 ~6k，高 reasoningEffort 时 reasoning 与正文共享该上限，摘要质量先天受限；32k 窗口无论怎么配，摘要输出都在 6k–16k 量级；
-- **插件的 LocalCompactionEngine 未迁移**到 agent/request-finish（README 兼容性说明）：0.4 上挂本地引擎时溢出恢复不触发，本报告全部分析针对自带 basic 引擎。
+- **插件的 LocalCompactionEngine 已迁移**到 agent/request-finish（本仓库修复，含 max-tokens 静默截断），0.4 上挂本地引擎时溢出恢复同样可用；本报告全部分析针对自带 basic 引擎。
 
 ## 6. 旧报告 §8 建议的落实情况
 

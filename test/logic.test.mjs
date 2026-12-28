@@ -955,7 +955,7 @@ test('thresholdMode: compactIfNeeded 压力路径按模式使用各自触发阈�
   assert.equal(utilAtThreshold.calls(), 1)
 })
 
-test('thresholdMode: 溢出恢复重试 handler 在 default 允许 1 次、utilization 允许 3 次（冷却中仍生效）', async () => {
+test('thresholdMode: 溢出恢复（agent/request-finish）重试 handler 在 default 允许 1 次、utilization 允许 3 次（冷却中仍生效）', async () => {
   for (const [thresholdMode, maxRetries] of [['default', 1], ['utilization', 3], ['utilization', 2]]) {
     const events = [{ type: 'turn/start', data: { turn: 1 }, seq: 0 }, { type: 'user/message', data: { role: 'user', content: [] }, seq: 1 }]
     const session = {
@@ -983,18 +983,66 @@ test('thresholdMode: 溢出恢复重试 handler 在 default 允许 1 次、utili
       return { shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 }, shadowedTokenCount: 10 }
     }
     engine._registerAutomaticCompaction()
-    const onError = handlers['agent/request-error']
+    const onFinish = handlers['agent/request-finish']
+    const overflowPayload = () => ({ agent, reason: { kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE } }, signal: { aborted: false } })
     const next = async () => ({ kind: 'next' })
     for (let i = 0; i < maxRetries; i += 1) {
-      const action = await onError({ agent, failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE }, signal: { aborted: false } }, next)
-      assert.deepEqual(action, { kind: 'retry' }, `${thresholdMode} 第 ${i + 1} 次溢出应恢复重试`)
-    }
-    assert.equal(compactCalls, maxRetries)
-    // 第 maxRetries + 1 次连续溢出不再恢复，交回下游 next()
-    const exhausted = await onError({ agent, failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE }, signal: { aborted: false } }, next)
-    assert.deepEqual(exhausted, { kind: 'next' })
-    assert.equal(compactCalls, maxRetries)
+      const action = await onFinish(overflowPayload(), next)
+     assert.deepEqual(action, { kind: 'retry' }, `${thresholdMode} 第 ${i + 1} 次溢出应恢复重试`)
+   }
+   assert.equal(compactCalls, maxRetries)
+   // 第 maxRetries + 1 次连续溢出不再恢复，交回下游 next()
+    const exhausted = await onFinish(overflowPayload(), next)
+   assert.deepEqual(exhausted, { kind: 'next' })
+   assert.equal(compactCalls, maxRetries)
   }
+ })
+
+test('agent/request-finish: max-tokens 静默截断也触发溢出恢复（beforeResend 内压缩）', async () => {
+  const events = [
+    { type: 'turn/start', data: { turn: 1 }, seq: 0 },
+    { type: 'user/message', data: { role: 'user', content: [] }, seq: 1 },
+    { type: 'assistant/message', data: { message: { content: [] } }, seq: 2 },
+  ]
+  const session = {
+    seq: events.length,
+    surface: { nodes: [1, 2], replaceGeneration: 0 },
+    eventAt: (seq) => events[seq],
+    deriveEventMessage: (event) => event?.data ?? null,
+    requestHeader: () => ({ config: { provider: 'local', model: 'm' } }),
+  }
+  const agent = { session }
+  const handlers = {}
+  const engine = Object.create(LocalCompactionEngine.prototype)
+  engine.config = resolveCompactionEngineConfig({})
+  engine.warnedTargets = new Set()
+  engine.overflowRetries = new WeakMap()
+  engine.overflowAgents = new WeakMap()
+  engine.cooledSessions = new WeakMap()
+  engine.ctx = {
+    on: (event, fn) => { handlers[event] = fn },
+    logger: { info: () => {}, warn: () => {} },
+    tokenMeter: { measure: () => ({ nodes: [{ seq: 1, tokens: 10 }, { seq: 2, tokens: 10 }], totalTokens: 20 }) },
+  }
+  let compactCalls = 0
+  engine.compactIfNeeded = async (_agent, trigger) => {
+    assert.equal(trigger, 'context-overflow')
+    compactCalls += 1
+    session.surface.replaceGeneration += 1
+    return { shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 }, shadowedTokenCount: 10 }
+  }
+  engine._registerAutomaticCompaction()
+  const onFinish = handlers['agent/request-finish']
+  const next = async () => ({ kind: 'next' })
+  const action = await onFinish({ agent, reason: { kind: 'max-tokens', maxTokens: 16384 }, signal: { aborted: false } }, next)
+  assert.equal(action?.kind, 'retry')
+  assert.equal(typeof action.beforeResend, 'function')
+  await action.beforeResend()
+  assert.equal(compactCalls, 1)
+  // 默认溢出重试上限 1 已用尽：下一次溢出交回 next()
+  const exhausted = await onFinish({ agent, reason: { kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE } }, signal: { aborted: false } }, next)
+  assert.deepEqual(exhausted, { kind: 'next' })
+  assert.equal(compactCalls, 1)
 })
 
 // ---------------------------------------------------------------------------
