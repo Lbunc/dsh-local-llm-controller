@@ -29,7 +29,7 @@ The control page lives in Settings → Local LLM (left nav, below Agent Presets)
 - **Dual-slot model management**: slots A / B each bind a model folder; all GGUFs inside are auto-scanned into a pickable list. The vision projector (mmproj) is auto-detected and auto-attached in vision mode.
 - **Eight launch-parameter groups**: organized by slot × text/vision × fast/long, with freely editable rows and prefilled basics, Each row can be marked as a switch or a value.
 - **One-click session hookup**: writes the picked model into the DSH model page (see the entry table in the usage flow), ready to pick at the bottom of any session.
-- **Local compaction engine** (v2.1.4): shipped as a subpath export, a local replacement for the DSH built-in compaction engine targeting 32k~256k windows. See [the local compaction engine doc](docs/local-compaction-engine.en.md).
+- **Local compaction engine** (v2.1.4): shipped as a subpath export, a local replacement for the DSH built-in compaction engine targeting 32k~256k windows. See [the local compaction engine doc](docs/compaction/local-compaction-engine.en.md).
 
 > This plugin only connects DSH ↔ llama.cpp: it ships neither the llama-server binary nor models. Those come from upstream [llama.cpp](https://github.com/ggml-org/llama.cpp) and community quantizations (e.g. Hugging Face).
 
@@ -83,7 +83,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # equiva
    | Written entry | Value |
    | :- | :- |
    | contextWindow | The slot's fast-group -c value |
-   | maxTokens | One quarter of that -c value (reduced from one half in v2.1.2; default mode's pressure term subtracts the full maxTokens registered on the model entry, and an optional utilization mode `thresholdMode: 'utilization'` is also available — see [the local compaction engine doc](docs/local-compaction-engine.en.md)) |
+   | maxTokens | One quarter of that -c value (reduced from one half in v2.1.2; default mode's pressure term subtracts the full maxTokens registered on the model entry, and an optional utilization mode `thresholdMode: 'utilization'` is also available — see [the local compaction engine doc](docs/compaction/local-compaction-engine.en.md)) |
    | input | Input modalities of the slot's current mode: `text` for a text slot, `text` + `image` for a vision slot (updated after switching slot/mode and starting) |
 
    > **Reasoning-effort mapping**: the written model entry carries four `reasoningEfforts` tiers; the default tier is `high`, which passes `xhigh` to the model. Full mapping: `off → none`, `low → low`, `medium → high`, `high → xhigh`. These values target Qwen-family chat templates (Qwen4 accepts only `xhigh/high/low/off`). Other templates may accept different values — edit the entry's actual passed value on the DSH Models page; the ready-time auto-sync only updates contextWindow/maxTokens/input and leaves such manual edits alone, but another「Add to model list」click rewrites the entries wholesale from the plugin config and resets them.
@@ -132,27 +132,26 @@ The command automatically cleans the profile's bundle registration and dependenc
 | llm-pi-ai.providers.dsh-local in the profile patch | The model-page entry written by Add to model list; still usable when running the same port manually, delete if unused |
 | The version-exempt line in pnpm-workspace.yaml | Install metadata that remove does not recycle; harmless |
 
-> [!NOTE]
-> Upgrading from v2.0.x: the old local-llm section in settings.yaml was renamed into settings.yaml.imported during the one-time DSH 0.1.7 import; nothing reads it anymore, no action needed.
-
 ## Recommended launch parameters
 
 > Baseline measured on v1.x. Each line below is one set — paste it into the matching launch-parameter group, or use it to run llama-server manually. Plugin-managed parameters are never added manually (see usage flow step 4).
 
-**35B** (Occamy-1.0, MoE, IQ4_NL)
+**35B** (Qwen4-35B-A3B, engram, MoE, IQ4_NL)
+
+> Finalized configurations and measurements: [10-qwen4-35B-A3B-engram.md](docs/measurements/10-qwen4-35B-A3B-engram.md) (G2/G5 tiers).
 
 **text**
 
 ```text
-35B · text · fast        : -ngl 99 -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 8608 --load-mode none --reasoning-budget 8192 --cache-ram 2048 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 32768 --metrics --slots
-35B · text · long        : -ngl 99 -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 7600 --load-mode none --reasoning-budget 8192 --cache-ram 4096 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 131072 --metrics --slots
+35B · text · fast        : -ngl 99 -fa on -c 32768 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 7700 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 2048 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
+35B · text · long        : -ngl 99 -fa on -c 262144 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 3800 --moe-cache-cpu-share 0.8 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 4200 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
 ```
 
 **vision**
 
 ```text
-35B · vision · fast      : -ngl 99 -mmdev none -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 8608 --load-mode none --reasoning-budget 8192 --cache-ram 2048 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 32768 --metrics --slots
-35B · vision · long      : -ngl 99 -mmdev none -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 7600 --load-mode none --reasoning-budget 8192 --cache-ram 4096 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 131072 --metrics --slots
+35B · vision · fast      : -ngl 99 -mmdev none -fa on -c 32768 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 7700 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 2048 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
+35B · vision · long      : -ngl 99 -mmdev none -fa on -c 262144 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 3800 --moe-cache-cpu-share 0.8 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 4200 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
 ```
 
 **9B** (Qwen3.5-9B, Dense, Q4_K_M)
@@ -193,15 +192,15 @@ Full measurements, model-selection conclusions, and the experiment methodology a
 
 ## Further reading
 
-- [Tuning report archive (per-model reports)](docs/measurements/README.md): a cross-model lessons digest plus one report per model — 35B / 9B / 27B / Occamy (numbered 00-08) — with a conclusions digest, cross-model capability comparison, and raw-log locations.
-- [Occamy-1.0 tuning & deployment archive (`-ncmoe`)](docs/measurements/07-occamy-ncmoe.md): includes vision-preset measurements; the same-vram three-tier comparison of the `-cmoe` expert-cache configuration versus the `-ncmoe` static-offload configuration is in [08-occamy-cmoe.md](docs/measurements/08-occamy-cmoe.md).
+- [Tuning report archive (per-model reports)](docs/measurements/README.md): a cross-model lessons digest plus one report per model — 35B / 9B / 27B / Occamy / Inkling-2-Mini / Qwen4-35B-A3B (numbered 00-10) — with a conclusions digest, cross-model capability comparison, and raw-log locations.
+- [Testing project common experience (cross-model measurement lessons)](docs/measurements/00-测试项目共同经验.md): cross-model universal measurement lessons and methodology in 14 sections — sampling-window contamination, measurement methodology, MoE expert cache, KV quantization, speculative decoding, prompt cache and context checkpoints, and more; applies to all subsequent model documents.
 - [llm-experiment-design · DSH tuning skill](docs/llm-experiment-design/SKILL.md): a skill for deep-tuning a new GGUF, scheduling scripts and interpreting results through the pipeline of runtime probing → necessity-gated scans → four-signal measurements → capability verification, delivering a reproducible set of optimal launch parameters (MoE and dense both supported).
 
 ## Local compaction engine (v2.1.4)
 
 The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export. It extends the official CompactionEngine base class and replaces the DSH built-in compaction engine. Targeting 32k~256k local context windows, it was originally built to fix two failure modes of the older built-in engine: the trigger threshold being crushed (or silently disabled) by a fixed reservation, and a feedback loop in which the post-compaction usage re-triggers compaction on the next turn. DSH 0.4's built-in engine has fixed both; this engine's remaining unique value is: its `default` mode subtracts the routed output reservation into the pressure line, so a full-output step structurally never overflows the window (basic does not subtract it and relies on overflow recovery); a deterministic truncation checkpoint guarantees compaction always lands — never a hard failure — even when the whole summary ladder fails; plus a utilization mode (~92% trigger) and detailed Chinese diagnostics.
 
-The full write-up — package name and form, differences from the older DSH default, core mechanisms (threshold-mode formulas and guarantee boundary, comparison tables), comparison with the DSH built-in engine, adoption guide, and all configuration keys — lives in [docs/local-compaction-engine.en.md](docs/local-compaction-engine.en.md).
+The full write-up — package name and form, differences from the older DSH default, core mechanisms (threshold-mode formulas and guarantee boundary, comparison tables), comparison with the DSH built-in engine, adoption guide, and all configuration keys — lives in [docs/compaction/local-compaction-engine.en.md](docs/compaction/local-compaction-engine.en.md).
 
 ## License
 

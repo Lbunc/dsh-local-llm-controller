@@ -16,6 +16,8 @@
 | **35B UD**（IQ4_NL） | qwen35moe MoE | 16.80 GB | `-ncmoe 18` + KV q4_0 + **32K**；长上下文 `-ncmoe 20 -c 131072` | 62-66 t/s | 32K（速度）~ 160K（q4_0） | [06](06-35B-UD.md) |
 | **Occamy-1.0**（IQ4_NL） | qwen35moe MoE | 18.42 GB | `-ncmoe 20` + KV q8_0 + **32K** + **`-t 14`**；长上下文 `-ncmoe 22 -c 131072` | **73 t/s**（长生成）/ 78（短生成）；`-t 14` 比默认 20 快 +18.8% | q8_0 = 131072（128K）@ `-ncmoe 22`；q8_0 = 80K @ `-ncmoe 20` | [07](07-occamy-ncmoe.md) |
 | **Occamy `-cmoe`**（专家缓存） | 同上 | 同上 | `-cmoe --moe-cache-mib N --load-mode none`（N 按等显存上限取值，见 [08 §4/§5](08-occamy-cmoe.md)） | 同显存三档全部领先 `-ncmoe` 方案：32K +25.4% / 128K +13.2% / 256K +8.3%（6 样本方向一致） | 与 `-ncmoe` 方案同量级（b11702 复核） | [08](08-occamy-cmoe.md) |
+| **Inkling-2-Mini**（IQ3_S） | 26.07B MoE（128 专家 top-8；8 层全注意力 + 40 层滑窗 1024） | 10.63 GiB | `-ncmoe 2` + KV q4_0 + dspark 草稿 n-max 2 @32K；256K 档 `-ncmoe 12` | decode **86–97 t/s**（32K）；256K 27–29 | 256K（本机实测上限；原生 1M） | [09](09-inkling2-mini.md) |
+| **Qwen4-35B-A3B**（engram · IQ4_NL） | 41 层：40 主层（Gated DeltaNet + QSA 稀疏注意力）+ blk.40 MTP；KV 只在 11 层 | 主模型 20.01 GiB + engram 10.73 GiB（SSD 按需读） | 32K → G2（q8_0 KV）；256K → G5（q8_0，moe-cache 3800）；MTP `--spec-draft-n-max 4` | D **75.18**（32K）/ **62.42**（256K）；P ~923 / 986 | 256K（1M 不可行：仅 KV 需 13.6 GiB） | [10](10-qwen4-35B-A3B-engram.md) |
 
 > **Occamy-1.0** 是对 Qwen3.6-35B-A3B **后训练检查点继续做 co-work 智能体训练**得到的模型
 > （论文 [arXiv:2609.11977](https://arxiv.org/abs/2609.11977)），与 UD-IQ4_NL **架构完全相同**
@@ -43,8 +45,10 @@
 | [06-35B-UD.md](06-35B-UD.md) | Qwen3.6-35B-A3B-UD-IQ4_NL（16.80 GB，无 TPM） |
 | [07-occamy-ncmoe.md](07-occamy-ncmoe.md) | Occamy-1.0 IQ4_NL 调优与部署存档（`-ncmoe` 方案，含视觉预设实测） |
 | [08-occamy-cmoe.md](08-occamy-cmoe.md) | Occamy-1.0 `-cmoe` 缓存方案（三档部署配置，×16 链路复核） |
+| [09-inkling2-mini.md](09-inkling2-mini.md) | Inkling-2-Mini IQ3_S（26.07B MoE，特性速览：六档上下文定稿配置与日常命令；b12858） |
+| [10-qwen4-35B-A3B-engram.md](10-qwen4-35B-A3B-engram.md) | Qwen4-35B-A3B engram IQ4_NL（特性速览：六档配置、engram PLE 与内置 MTP 要点；b13417） |
 
-每份模型报告统一采用四段结构：§0 简介 → §1 索引 → §2 最佳推荐参数 → §3~§7 有效测试记录。
+每份模型报告统一采用四段结构：§0 简介 → §1 索引 → §2 最佳推荐参数 → §3~§7 有效测试记录；09/10 为「特性速览」体例，只保留结论与定稿配置（完整数据存档在仓库外）。
 
 ***
 
@@ -54,12 +58,12 @@
 | --- | --- |
 | GPU | RTX 4070 SUPER 12GB（12282 MiB） |
 | CPU | i5-13600KF（6P+8E，20 线程 / 14 物理核） |
-| llama.cpp | b10488 / b10883（00~07 号文档）；b11702（08 号文档） |
+| llama.cpp | b10488 / b10883（00~07 号文档）；b11702（08 号文档）；b12858（09 号文档）；b13417（10 号文档） |
 | 端口 / 鉴权 | 55555 / apiKey 留空（header `Bearer dsh-local-llm`） |
 
 **固定参数**（所有测试一致）：`-ngl 99 -fa on -t 20 -tb 20 -np 1 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 --slots --metrics`，纯文本（不加载 mmproj），`--reasoning-budget 2048`。
 
-> **口径注意**：08 号文档测于 b11702 且经 PCIe ×16 链路修复复核，与 00~07 号文档（b10488/b10883）的数值不可直接跨版本对比。完整测量方法（四件套 / 深填充 / 可靠性规则）见 [../llm-experiment-design/SKILL.md](../llm-experiment-design/SKILL.md)，本目录只保留实测记录。
+> **口径注意**：08 号文档测于 b11702 且经 PCIe ×16 链路修复复核，与 00~07 号文档（b10488/b10883）的数值不可直接跨版本对比；09/10 号文档分别测于 b12858 / b13417，同样不与早期文档直接对比。完整测量方法（四件套 / 深填充 / 可靠性规则）见 [../llm-experiment-design/SKILL.md](../llm-experiment-design/SKILL.md)，本目录只保留实测记录。
 
 ***
 

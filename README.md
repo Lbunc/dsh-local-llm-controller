@@ -29,7 +29,7 @@
 - **双槽位模型管理**：槽位 A / B 各绑定一个模型文件夹，自动扫描其中全部 GGUF 生成候选列表；视觉投影器（mmproj）自动识别，视觉模式自动挂载。
 - **八组启动参数**：按槽位 × 文本/视觉 × 快速/长上下文划分，参数行自由增删，基础参数预填，每行可标记为开关或取值。
 - **一键接入会话**：将选中模型写入 DSH 模型页，会话底部即可选用本地模型对话。
-- **本地压缩引擎**（v2.1.4）：以子路径导出形式提供 DSH 内置压缩引擎的本地替代实现，面向 32k\~256k 本地窗口，详见[本地压缩引擎文档](docs/local-compaction-engine.md)。
+- **本地压缩引擎**（v2.1.4）：以子路径导出形式提供 DSH 内置压缩引擎的本地替代实现，面向 32k\~256k 本地窗口，详见[本地压缩引擎文档](docs/compaction/local-compaction-engine.md)。
 
 > 本插件仅承担 DSH 与 llama.cpp 之间的连接与控制：不包含 llama-server 本体，也不负责模型下载。二者分别来自上游 [llama.cpp](https://github.com/ggml-org/llama.cpp) 与社区量化发布（如 Hugging Face）。
 
@@ -72,7 +72,7 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
    | 写入条目          | 取值                                                  |
    | :------------ | :-------------------------------------------------- |
    | contextWindow | 槽位快速参数组的 -c 值                                       |
-   | maxTokens     | 上述 -c 值的四分之一（v2.1.2 起由二分之一下调；默认模式压力项按模型条目注册的 maxTokens 全量扣除参与阈值推导，另可选利用率模式 `thresholdMode: 'utilization'`，见[本地压缩引擎文档](docs/local-compaction-engine.md)） |
+   | maxTokens     | 上述 -c 值的四分之一（v2.1.2 起由二分之一下调；默认模式压力项按模型条目注册的 maxTokens 全量扣除参与阈值推导，另可选利用率模式 `thresholdMode: 'utilization'`，见[本地压缩引擎文档](docs/compaction/local-compaction-engine.md)） |
    | input         | 槽位当前模式的输入类型：文本档只有 `text`，视觉档为 `text` + `image`（切换槽位/模式并启动后更新） |
 
    > **思考档位映射**：写入模型条目时会附带四档 `reasoningEfforts`，默认档为 `high`，即向模型传 `xhigh`。完整映射为 `off → none`、`low → low`、`medium → high`、`high → xhigh`。这套取值面向 Qwen 系 chat 模板（Qwen4 只认 `xhigh/high/low/off`）；其他模型模板可接受的值可能不同，可在 设置 → 模型 页直接修改该模型条目的实际传入值；就绪时的自动同步只更新上下文大小、最大输出与输入类型，不会覆盖这类手工修改，但再次点击「添加到模型列表」会按插件配置整体重写条目，手工修改将被重置。
@@ -103,27 +103,26 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 | profile 补丁中的 llm-pi-ai.providers.dsh-local | 「添加到模型列表」写入的模型页条目；手动运行同端口服务时仍可用，不用则删 |
 | pnpm-workspace.yaml 的版本豁免行                 | 卸载不回收的安装元数据，无害                       |
 
-> \[!NOTE]
-> 从 v2.0.x 升级：旧版 settings.yaml 中的 local-llm 配置段已随 DSH 0.1.7 的一次性导入更名为 settings.yaml.imported，无程序读取，无需处理。
-
 ## 推荐启动参数
 
 > 12G VRAM + 32G RAM
 
-**35B（Occamy-1.0，MoE，IQ4_NL）**
+**35B（Qwen4-35B-A3B，engram，MoE，IQ4_NL）**
+
+> 定稿配置与实测数据见 [10-qwen4-35B-A3B-engram.md](docs/measurements/10-qwen4-35B-A3B-engram.md)（G2/G5 档位）。
 
 **文本**
 
 ```text
-35B · 文本 · 快速    : -ngl 99 -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 8608 --load-mode none --reasoning-budget 8192 --cache-ram 2048 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 32768 --metrics --slots
-35B · 文本 · 长上下文 : -ngl 99 -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 7600 --load-mode none --reasoning-budget 8192 --cache-ram 4096 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 131072 --metrics --slots
+35B · 文本 · 快速    : -ngl 99 -fa on -c 32768 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 7700 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 2048 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
+35B · 文本 · 长上下文 : -ngl 99 -fa on -c 262144 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 3800 --moe-cache-cpu-share 0.8 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 4200 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
 ```
 
 **视觉**
 
 ```text
-35B · 视觉 · 快速    : -ngl 99 -mmdev none -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 8608 --load-mode none --reasoning-budget 8192 --cache-ram 2048 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 32768 --metrics --slots
-35B · 视觉 · 长上下文 : -ngl 99 -mmdev none -fa on -np 1 --cache-type-k q8_0 --cache-type-v q8_0 -cmoe --moe-cache-mib 7600 --load-mode none --reasoning-budget 8192 --cache-ram 4096 --ctx-checkpoints 8 --temp 0.6 --top-k 20 --top-p 0.95 --min-p 0.0 --repeat-penalty 1 --presence-penalty 0 -c 131072 --metrics --slots
+35B · 视觉 · 快速    : -ngl 99 -mmdev none -fa on -c 32768 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 7700 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 2048 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
+35B · 视觉 · 长上下文 : -ngl 99 -mmdev none -fa on -c 262144 -ub 1024 -b 2048 -np 1 -t 14 -tb 14 -ctk q8_0 -ctv q8_0 -cmoe --moe-cache-mib 3800 --moe-cache-cpu-share 0.8 -lm auto -lzm on -ot per_layer_token_embd=CPU --cache-ram 4200 --ctx-checkpoints 8 -fit off --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-n-min 0 -ctkd q8_0 -ctvd q8_0 --metrics --slots --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0.0
 ```
 
 **9B（Qwen3.5-9B，Dense，Q4_K_M）**
@@ -164,15 +163,15 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 
 ## 推荐阅读
 
-- [本地模型调优实测存档（分模型报告）](docs/measurements/README.md)：跨模型共同经验 + 35B / 9B / 27B / Occamy 每模型一份实测报告（编号 00-08），含结论速览、横向能力对比与原始日志留存说明。
-- [Occamy-1.0 调优与部署存档（`-ncmoe` 方案）](docs/measurements/07-occamy-ncmoe.md)：含视觉预设实测；`-cmoe` 方案与 `-ncmoe` 方案的同显存三档对照见 [08-occamy-cmoe.md](docs/measurements/08-occamy-cmoe.md)。
+- [本地模型调优实测存档（分模型报告）](docs/measurements/README.md)：跨模型共同经验 + 35B / 9B / 27B / Occamy / Inkling-2-Mini / Qwen4-35B-A3B 每模型一份实测报告（编号 00-10），含结论速览、横向能力对比与原始日志留存说明。
+- [测试项目共同经验（跨模型通用测量教训）](docs/measurements/00-测试项目共同经验.md)：跨模型通用的测量教训与方法论，共 14 节——采样窗口污染、测量方法论、MoE 专家缓存、KV 量化、投机解码、prompt 缓存与上下文检查点等；适用于所有后续模型文档。
 - [llm-experiment-design · DSH 调优 Skill](docs/llm-experiment-design/SKILL.md)：面向新 GGUF 深度调优的 Skill，按「运行时探查 → 必要性驱动扫描 → 四件套测量 → 能力验证」流程输出可复现的最优启动参数（MoE 与 Dense 通用）。
 
 ## 本地压缩引擎（v2.1.4）
 
 本插件以子路径导出形式提供压缩引擎 LocalCompactionEngine，继承官方 CompactionEngine 基类，用于替换 DSH 内置压缩引擎。面向 32k\~256k 本地上下文窗口，最初为了解决旧内置引擎的两类问题：触发阈值被固定预留量压低乃至静默停用；压缩后占用仍然偏高，下一轮再次触发压缩形成正反馈。DSH 0.4 的内置引擎已解决这两类问题；本引擎剩下的独特价值在于：`default` 档把路由输出预留扣进压力线，一步满输出结构上不越窗（basic 不扣预留、靠溢出恢复兜底）；摘要全链路失败时仍有确定性截断式检查点兜底，压缩永不硬失败；另有利用率模式（触发点约 92%）与中文细粒度诊断。
 
-完整说明（包名与存在形式、与旧版 DSH 默认压缩的区别、核心机制、阈值模式公式与保证边界、两模式阈值与触发点对照表、与 DSH 自带压缩引擎的对比与取舍、接入方式与全部配置键）见 [docs/local-compaction-engine.md](docs/local-compaction-engine.md)。
+完整说明（包名与存在形式、与旧版 DSH 默认压缩的区别、核心机制、阈值模式公式与保证边界、两模式阈值与触发点对照表、与 DSH 自带压缩引擎的对比与取舍、接入方式与全部配置键）见 [docs/compaction/local-compaction-engine.md](docs/compaction/local-compaction-engine.md)。
 
 ## 许可
 

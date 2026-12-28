@@ -1,6 +1,6 @@
 # Local compaction engine (v2.1.4)
 
-> Plugin overview and quick start: [README.en.md](../README.en.md).
+> Plugin overview and quick start: [README.en.md](../../README.en.md).
 
 The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export. It extends the official CompactionEngine base class and replaces the DSH built-in compaction engine. Targeting 32k~256k local context windows, it fixes two failure modes of the built-in engine: the trigger threshold being crushed (or silently disabled) by a fixed reservation, and a feedback loop in which the post-compaction usage re-triggers compaction on the next turn.
 
