@@ -14,7 +14,9 @@ The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export
 | Runtime registration | The engine registers as ctx.compaction; the manual /compact command stays compatible |
 | Host dependencies | @deepseek-ai/dsh-* declared as >=0.4.0-rc.1, provided by the DSH host — future DSH upgrades require no version edits |
 
-## Differences from the DSH default
+## Differences from the older DSH default (0.1.x/0.2.x era)
+
+> This table compares against the older built-in engine from the DSH 0.1.x/0.2.x era. DSH 0.4.0-rc.1 rewrote it; for the latest comparison and how to choose, see "Comparison with the DSH built-in compaction engine (0.4.0-rc.1)" below.
 
 | Aspect | DSH default (dsh-compaction-basic) | This engine |
 | :- | :- | :- |
@@ -104,6 +106,29 @@ In default mode the ratio line binds at all four sizes (at 32K and 128K the pres
 
 ¹ Nominal budget assumes `B_ref = W − (T + 512) − margin` (replay overhead `H_allow = 512`), and **all four nominal values are above the 4096 hard floor**. It is not a fixed cap: the runtime `maxTokens` is always `W − actual replay estimate − margin`. Overshoot `S − T` at the crossing step consumes summary budget token for token: after the 512-token instruction allowance, 32K tolerates about **1536 tokens** of extra overshoot before dropping below 4096 (128K about **3584**, 256K about **11776**, 1M far more). If full-tail budget falls below 4096, replay switches to shadowed-only (freeing the retained tail K into output budget) and recomputes; only when shadowed-only budget is also `< 4096` does it fall back to cloud / truncation.
 
+## Comparison with the DSH built-in compaction engine (0.4.0-rc.1)
+
+DSH 0.4.0-rc.1 rewrote the built-in engine `@deepseek-ai/dsh-compaction-basic`, fixing most of the problems this engine was originally built for: the trigger threshold no longer subtracts the routed output reservation (default trigger ratio raised to 0.9; 32k windows can be enabled with just two config keys — `headroomTokens: 8192` + `minSummaryTokens: 4096` — triggering at 75%), the summary output budget is fitted to the remaining window (`fittedOutputCap`) with degradation retries, the checkpoint length cap structurally prevents the "compress-then-recompress" feedback loop, and overflow recovery is wired to `agent/request-finish` (including `max-tokens` silent truncation). **In default scenarios the two are already highly overlapping**; the choice rests only on the unique capabilities below and one cost.
+
+### Unique here, not fixable by basic configuration
+
+| Capability | This engine | basic 0.4.0-rc.1 |
+| :- | :- | :- |
+| "One full-output step never overflows the window" guarantee | `default` mode subtracts `reserved` into the pressure line; `T ≤ W − reserved − margin` holds unconditionally, so a full-output step never crosses the window | The formula does not subtract `reserved` and no config key changes that; when `reserved > headroomTokens` (e.g. the 256k preset's `c/4 = 65536 > 32768`), a full output near the trigger can overflow, digested by overflow recovery (one failed/truncated request + compaction + resend) |
+| Compaction never hard-fails | The ladder ends in a deterministic truncation checkpoint (head 40% / tail 60%, budget `max(64, min(4096, shadowed/4))`), so compaction always lands | The degradation ladder (shrink tool results → drop oldest nodes → halve the estimate → switch route) can ultimately hard-fail: the turn errors and the pressure breaker pauses (`maxPressureFailures` defaults to 3) |
+| Trigger ceiling | Utilization mode ~92% (256k: 237568, 90.63%) | `thresholdRatio` is bound by `headroomTokens`; 256k caps at 229376 (87.5%) |
+| Diagnostics | Chinese logs: binding line, each summary-ladder step, replay-degradation reason | English, terse |
+
+### In basic, absent here (fork drift cost)
+
+This engine's trigger/recovery machinery is adapted from basic 0.2.0-rc.1. Later basic additions it has not synced: model-switch pressure (a route switch first compacts below the new route's threshold, else `MODEL_SWITCH_COMPACTION_FAILED` keeps the original model), the pressure breaker (pause after 3 consecutive failures), halved re-quoting when quoted dialogue exceeds its cap, and per-model policies (`modelPolicies`) for per-route configuration. DSH 0.4 removing `agent/request-error` once left this engine's overflow recovery dead (now fixed by migrating to `agent/request-finish`), and the source header still compares against the old basic — **keeping this engine means carrying the fork-drift cost indefinitely**.
+
+### How to choose
+
+- **256k long-context main scenario, accepting that overflow is digested by recovery** → basic's defaults suffice (trigger 87.5%, summary budget ~24k, complete recovery); no need to mount this engine.
+- **32k small window** → basic works with `headroomTokens: 8192` + `minSummaryTokens: 4096` (trigger 75%); this engine's `default` mode works out of the box (trigger 70%, `reserved` fully subtracted, structurally never overflows).
+- **Valuing zero failed requests or compaction that never hard-fails** (unattended runs, expensive single-slot local prefill) → this engine still has irreplaceable value; its utilization mode's safety net is restored on 0.4 (after the overflow-recovery migration), but basic's newer mechanisms (model-switch pressure, breaker) are still missing.
+- The two share a lineage (this engine is adapted from basic 0.2.0-rc.1) and behave identically in commit structure, tool pairing, and checkpoint format, so switching between them is cheap.
 ## Adoption: create a custom agent mode
 
 The engine cannot automatically replace the compaction group built into the shipped presets: the official patch mechanism cannot address the plugin list inside a preset. To use it, create a custom agent mode (preset) in DSH and declare a compaction group in its plugin list:
