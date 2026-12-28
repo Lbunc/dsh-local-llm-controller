@@ -1,5 +1,7 @@
 # DSH 本地模型「上下文用了 1/3 就自动压缩」根因报告
 
+> **版本声明**：本报告基于 DSH 0.1.7-rc.2 / @deepseek-ai/dsh-compaction-basic 0.1.7-rc.2（dsh-local-llm-controller 2.1.0）的旧压缩引擎，文中代码行号均对应该版本，全部结论（§1–§8）仅适用于该旧版本。**DSH 0.4.0-rc.1 已重写压缩引擎组件**：触发阈值不再扣减路由输出预留（maxTokens）、压缩预留量（headroomTokens）默认减半为 32768、触发比例（thresholdRatio）升至 0.9、摘要输出预算按剩余窗口拟合（fittedOutputCap）并带降级重试、溢出恢复改挂 agent/request-finish 事件——§1–§5 的根因在 0.4.0-rc.1 上已不成立（仅 32k 窗口默认仍停用主动压缩），§8 的上游建议大部分已落实。新引擎机制、兜底机制与 256k/32k 表现见 [dsh-local-compaction-report-0.4.0-rc.1.md](dsh-local-compaction-report-0.4.0-rc.1.md)。
+
 | | |
 |---|---|
 | 现象发生时间 | 2026-09-27 19:36–19:38 (+08:00) |
