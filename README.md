@@ -150,10 +150,10 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 
 | 参数 | 实测事实 | 建议 |
 | :--- | :--- | :--- |
-| `--ctx-checkpoints N` | checkpoint 只在 user 消息起点或接近 prompt 末尾创建（间距下限 8192）；每份固定约 **71.5 MiB**，且**占主机内存、不占显存**（随 prompt 状态一起计入 `--cache-ram` 额度） | **8**。N=4 在 214K prompt 上只覆盖最后 17.6K token，尾部改写直接 0 命中；N=8 覆盖约 74K |
-| `--cache-ram N` | 214K prompt 的完整状态实测约 3,149 MiB（含投机解码草稿 288 MiB），加 4 份 checkpoint 的条目为 3,435 MiB；装不下时该状态**直接不保存**（不截断、不降级） | 170K 规模 ≥ **3584**；215K 规模 **4096** |
+| `--ctx-checkpoints N` | checkpoint 只在 user 消息起点或接近 prompt 末尾创建（间距下限 8192）；每份固定约 **71.5 MiB**，且**占主机内存、不占显存**（显存里插槽的 KV cache 检查点大小额度不计入 `--cache-ram`；提示词快照及其对应的检查点大小才计入 `--cache-ram` 额度） | **8** |
+| `--cache-ram N` | 214K prompt 的完整状态实测约 3,149 MiB（含投机解码草稿 288 MiB），加 4 份 checkpoint 的条目为 3,435 MiB；装不下时该状态**直接不保存**（不截断、不降级） | 170K 规模 ≥ **3584**；215K 规模 **4096**；223K 上下文搭配 8 检查点建议 **4200** |
 
-> 显存吃紧时该降的是 `-c`（256K 的 q8_0 KV 约 3.4 GiB），不是 checkpoint 数量。
+> 如果不开启自动审查等多并发请求功能，单 slot 下 `--cache-ram 0` 也能正常使用。
 
 ## 日志与报告
 
@@ -175,9 +175,9 @@ npx @deepseek-ai/dsh plugin --profile web add dsh-local-llm-controller  # 未全
 
 ## 本地压缩引擎（v2.1.4）
 
-本插件以子路径导出形式提供压缩引擎 LocalCompactionEngine，继承官方 CompactionEngine 基类，用于替换 DSH 内置压缩引擎。面向 32k\~256k 本地上下文窗口，解决内置引擎的两类问题：触发阈值被固定预留量压低乃至静默停用；压缩后占用仍然偏高，下一轮再次触发压缩形成正反馈。
+本插件以子路径导出形式提供压缩引擎 LocalCompactionEngine，继承官方 CompactionEngine 基类，用于替换 DSH 内置压缩引擎。面向 32k\~256k 本地上下文窗口，最初为了解决旧内置引擎的两类问题：触发阈值被固定预留量压低乃至静默停用；压缩后占用仍然偏高，下一轮再次触发压缩形成正反馈。DSH 0.4 的内置引擎已解决这两类问题；本引擎剩下的独特价值在于：`default` 档把路由输出预留扣进压力线，一步满输出结构上不越窗（basic 不扣预留、靠溢出恢复兜底）；摘要全链路失败时仍有确定性截断式检查点兜底，压缩永不硬失败；另有利用率模式（触发点约 92%）与中文细粒度诊断。
 
-完整说明（包名与存在形式、与 DSH 默认压缩的区别、核心机制、阈值模式公式与保证边界、两模式阈值与触发点对照表、接入方式与全部配置键）见 [docs/local-compaction-engine.md](docs/local-compaction-engine.md)。
+完整说明（包名与存在形式、与旧版 DSH 默认压缩的区别、核心机制、阈值模式公式与保证边界、两模式阈值与触发点对照表、与 DSH 自带压缩引擎的对比与取舍、接入方式与全部配置键）见 [docs/local-compaction-engine.md](docs/local-compaction-engine.md)。
 
 ## 许可
 

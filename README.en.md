@@ -179,10 +179,10 @@ Full measurements, model-selection conclusions, and the experiment methodology a
 
 | Parameter | Measured facts | Recommendation |
 | :- | :- | :- |
-| `--ctx-checkpoints N` | Checkpoints are created only at user-message starts or near the prompt end (minimum spacing 8192). Each one is a **fixed** ~71.5 MiB, stored in **host RAM, not VRAM** (charged against the same `--cache-ram` budget as the prompt state). | **8**. N=4 covers only the last 17.6K tokens of a 214K prompt, so a tail rewrite hits 0; N=8 covers ~74K. |
-| `--cache-ram N` | A full 214K-prompt state measured ~3,149 MiB (including a 288 MiB speculative draft); that entry plus 4 checkpoints is 3,435 MiB. If it does not fit, the state is simply **not saved** (no truncation, no degradation). | ≥ **3584** at 170K; **4096** at 215K. |
+| `--ctx-checkpoints N` | Checkpoints are created only at user-message starts or near the prompt end (minimum spacing 8192). Each one is a **fixed** ~71.5 MiB, stored in **host RAM, not VRAM** (the KV-cache checkpoint size budget in the VRAM slot is not charged against `--cache-ram`; the prompt snapshot and its corresponding checkpoint size are what count against the `--cache-ram` budget). | **8**. |
+| `--cache-ram N` | A full 214K-prompt state measured ~3,149 MiB (including a 288 MiB speculative draft); that entry plus 4 checkpoints is 3,435 MiB. If it does not fit, the state is simply **not saved** (no truncation, no degradation). | ≥ **3584** at 170K; **4096** at 215K; **4200** at 223K with 8 checkpoints. |
 
-> When VRAM is tight, cut `-c` (a 256K q8_0 KV cache is ~3.4 GiB), not the checkpoint count.
+> If you don't enable concurrent-request features such as automatic review, a single slot works fine with `--cache-ram 0`.
 
 ## Logs and report
 
@@ -204,9 +204,9 @@ Full measurements, model-selection conclusions, and the experiment methodology a
 
 ## Local compaction engine (v2.1.4)
 
-The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export. It extends the official CompactionEngine base class and replaces the DSH built-in compaction engine. Targeting 32k~256k local context windows, it fixes two failure modes of the built-in engine: the trigger threshold being crushed (or silently disabled) by a fixed reservation, and a feedback loop in which the post-compaction usage re-triggers compaction on the next turn.
+The plugin ships a compaction engine, LocalCompactionEngine, as a subpath export. It extends the official CompactionEngine base class and replaces the DSH built-in compaction engine. Targeting 32k~256k local context windows, it was originally built to fix two failure modes of the older built-in engine: the trigger threshold being crushed (or silently disabled) by a fixed reservation, and a feedback loop in which the post-compaction usage re-triggers compaction on the next turn. DSH 0.4's built-in engine has fixed both; this engine's remaining unique value is: its `default` mode subtracts the routed output reservation into the pressure line, so a full-output step structurally never overflows the window (basic does not subtract it and relies on overflow recovery); a deterministic truncation checkpoint guarantees compaction always lands — never a hard failure — even when the whole summary ladder fails; plus a utilization mode (~92% trigger) and detailed Chinese diagnostics.
 
-The full write-up — package name and form, differences from the DSH default, core mechanisms (threshold-mode formulas and guarantee boundary, comparison tables), adoption guide, and all configuration keys — lives in [docs/local-compaction-engine.en.md](docs/local-compaction-engine.en.md).
+The full write-up — package name and form, differences from the older DSH default, core mechanisms (threshold-mode formulas and guarantee boundary, comparison tables), comparison with the DSH built-in engine, adoption guide, and all configuration keys — lives in [docs/local-compaction-engine.en.md](docs/local-compaction-engine.en.md).
 
 ## License
 
